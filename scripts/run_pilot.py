@@ -1,0 +1,45 @@
+"""Pilot starten: OmniSafe PPOLag gegen SACLag, alle Läufe parallel über den Launcher."""
+import argparse
+import sys
+from pathlib import Path
+
+import yaml
+
+from chrl.launch.launcher import run_all
+from chrl.launch.matrix import expand_matrix
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", type=Path, default=REPO / "configs" / "pilot.yaml")
+    p.add_argument("--base-config", type=Path, default=REPO / "configs" / "base.yaml")
+    p.add_argument("--runs-dir", type=Path, required=True)
+    p.add_argument("--max-parallel", type=int, default=6)
+    p.add_argument("--steps", type=int, default=1_000_000)
+    args = p.parse_args()
+
+    runs = expand_matrix(yaml.safe_load(args.config.read_text(encoding="utf-8")))
+
+    def command_for(spec, run_dir):
+        return [
+            sys.executable,
+            str(REPO / "scripts" / "run_omnisafe.py"),
+            "--algo", spec.system,
+            "--seed", str(spec.seed),
+            "--steps", str(args.steps),
+            "--budget", str(spec.budget),
+            "--episode-len", str(spec.episode_len),
+            "--run-dir", str(run_dir),
+            "--config", str(args.base_config),
+        ]
+
+    results = run_all(runs, command_for, args.runs_dir, max_parallel=args.max_parallel)
+    for run_id, state in results.items():
+        print(run_id, state)
+    sys.exit(1 if "failed" in results.values() else 0)
+
+
+if __name__ == "__main__":
+    main()
