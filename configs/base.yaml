@@ -4,6 +4,6 @@ episode_len: 1000
 device: cpu
 torch_threads: 1
 wandb:
-  enabled: false
-  entity: vk2825
+  enabled: true
+  entity: vk2825-hsu
   project: bachelor
