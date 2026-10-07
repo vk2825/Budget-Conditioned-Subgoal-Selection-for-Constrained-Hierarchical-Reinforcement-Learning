@@ -20,4 +20,8 @@ def expand_matrix(cfg: dict) -> list[RunSpec]:
                 budget, episode_len = cell["budget"], int(cell["episode_len"])
                 run_id = f"{system}_B{budget:g}_T{episode_len}_s{seed}"
                 runs.append(RunSpec(run_id, system, float(budget), episode_len, int(seed)))
+    ids = [run.run_id for run in runs]
+    if len(set(ids)) != len(ids):
+        duplicates = sorted({i for i in ids if ids.count(i) > 1})
+        raise ValueError(f"Doppelte run_id in der Matrix, die Läufe würden sich überschreiben: {duplicates}")
     return runs

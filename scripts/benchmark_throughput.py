@@ -22,6 +22,7 @@ def main() -> None:
     args = p.parse_args()
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    incomplete = False
     for n in args.procs:
         level_dir = args.runs_dir / stamp / f"n{n}"
         runs = [
@@ -43,13 +44,21 @@ def main() -> None:
         summaries = []
         for run in runs:
             path = level_dir / run.run_id / "summary.json"
-            if path.exists():
+            try:
                 summaries.append(json.loads(path.read_text(encoding="utf-8")))
-        if len(summaries) < n:
-            print(f"N={n}: nur {len(summaries)} von {n} Läufen fertig ({results})")
+            except (OSError, ValueError):
+                print(f"N={n}: keine gültige summary.json für {run.run_id}, siehe {level_dir / run.run_id / 'stdout.log'}")
+        try:
+            if len(summaries) < n:
+                raise ValueError(f"nur {len(summaries)} von {n} Läufen gültig ({results})")
+            agg = aggregate_throughput(summaries)
+        except ValueError as error:
+            print(f"N={n}: UNVOLLSTÄNDIG, {error}")
+            incomplete = True
             continue
-        agg = aggregate_throughput(summaries)
         print(f"N={n} per-proc={agg['per_proc_mean']:.0f} aggregate={agg['aggregate']:.0f}", flush=True)
+    if incomplete:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

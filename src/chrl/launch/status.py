@@ -1,24 +1,39 @@
 """Fortschritt eines Sweeps aus den Statusdateien der Läufe zusammenfassen."""
 import json
+import time
 from pathlib import Path
 
 
-def summarize(runs_dir: Path, total: int) -> dict:
-    """Zählt Läufe nach Zustand. `eta_s` = mittlere Dauer fertiger Läufe x offene Läufe / laufende Läufe."""
+def summarize(runs_dir: Path, total: int, stale_after_s: float = 1800.0) -> dict:
+    """Zählt Läufe nach Zustand. `eta_s` = mittlere Dauer fertiger Läufe x offene Läufe / laufende Läufe.
+
+    `stale` nennt Läufe im Zustand `running`, deren `stdout.log` seit mehr als `stale_after_s` Sekunden
+    nicht mehr beschrieben wurde (möglicherweise hängend). OmniSafe schreibt pro Epoche eine Ausgabe.
+    """
     counts = {"done": 0, "running": 0, "failed": 0}
     durations = []
+    stale = []
     for status_path in Path(runs_dir).glob("*/status.json"):
         try:
             status = json.loads(status_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (OSError, ValueError):
+            continue
+        if not isinstance(status, dict):
             continue
         state = status.get("state")
         if state in counts:
             counts[state] += 1
+        if state == "running":
+            try:
+                last_output = (status_path.parent / "stdout.log").stat().st_mtime
+            except OSError:
+                last_output = status.get("started_at") or 0.0
+            if time.time() - last_output > stale_after_s:
+                stale.append(status_path.parent.name)
         if state == "done" and status.get("finished_at") and status.get("started_at") is not None:
             durations.append(status["finished_at"] - status["started_at"])
     pending = max(0, total - sum(counts.values()))
     eta = None
     if durations:
         eta = (sum(durations) / len(durations)) * pending / max(counts["running"], 1)
-    return {**counts, "pending": pending, "eta_s": eta}
+    return {**counts, "pending": pending, "eta_s": eta, "stale": sorted(stale)}

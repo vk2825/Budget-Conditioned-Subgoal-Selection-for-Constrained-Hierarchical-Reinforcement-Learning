@@ -22,7 +22,8 @@ def _git(repo_dir: Path, *args: str) -> str | None:
 
 def collect_run_info(repo_dir: Path) -> dict:
     commit = _git(repo_dir, "rev-parse", "HEAD")
-    dirty = bool(_git(repo_dir, "status", "--porcelain")) if commit else False
+    status = _git(repo_dir, "status", "--porcelain") if commit else None
+    dirty = None if status is None else bool(status)  # None heißt: unbekannt, nicht "sauber"
     packages = {}
     for name in _PACKAGES:
         try:
