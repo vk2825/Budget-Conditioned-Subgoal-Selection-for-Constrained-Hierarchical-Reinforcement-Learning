@@ -1,0 +1,9 @@
+env_id: SafetyPointGoal1-v0
+budget: 25
+episode_len: 1000
+device: cpu
+torch_threads: 1
+wandb:
+  enabled: false
+  entity: vk2825
+  project: bachelor
