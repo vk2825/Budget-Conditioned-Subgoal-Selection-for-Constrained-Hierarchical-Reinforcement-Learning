@@ -14,6 +14,7 @@ dependencies = [
     "mujoco==2.3.3",
     "torch==2.14.1",
     "pyyaml",
+    "psutil",
     "pandas",
     "scipy",
     "matplotlib",
