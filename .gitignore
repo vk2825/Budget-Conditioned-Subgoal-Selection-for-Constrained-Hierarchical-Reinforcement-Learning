@@ -1,0 +1,34 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Trainingsläufe, Logs, Checkpoints
+runs/
+logs/
+wandb/
+tensorboard/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+
+# LaTeX-Hilfsdateien
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.bcf
+*.run.xml
+*.synctex.gz
+
+# System und Editor
+~$*
+.DS_Store
+Thumbs.db
+*.swp
