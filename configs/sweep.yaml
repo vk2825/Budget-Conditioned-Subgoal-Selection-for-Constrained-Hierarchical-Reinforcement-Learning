@@ -1,0 +1,8 @@
+systems: [baseline, chrl]
+cells:
+  - {budget: 10, episode_len: 1000}
+  - {budget: 25, episode_len: 1000}
+  - {budget: 50, episode_len: 1000}
+  - {budget: 25, episode_len: 500}
+  - {budget: 25, episode_len: 2000}
+seeds: [0, 1, 2, 3, 4]
