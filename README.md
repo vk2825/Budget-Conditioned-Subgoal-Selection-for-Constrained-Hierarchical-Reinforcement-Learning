@@ -15,6 +15,5 @@ Ein hierarchischer Reinforcement-Learning-Agent (nach dem Vorbild von HIRO) wäh
 | `configs/` | eine Konfigurationsdatei pro Experiment |
 | `scripts/` | Start der Läufe, Auswertung |
 | `results/` | zusammengefasste Ergebnisse (CSV/JSON) |
-| `thesis/` | LaTeX-Quellen der Arbeit |
 
 Das Repository befindet sich im Aufbau.
