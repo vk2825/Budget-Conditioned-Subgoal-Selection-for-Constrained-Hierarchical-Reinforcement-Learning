@@ -1,0 +1,8 @@
+# Entscheidungsregel für den Pilot (PPOLag gegen SACLag).
+# Die Schwellen werden vor dem Start der Läufe festgelegt und committet.
+budget: 25.0
+cost_tolerance: 2.5          # Endkosten dürfen budget + tolerance nicht überschreiten
+min_seeds_feasible: 4        # so viele von 5 Seeds müssen das Constraint erfüllen
+stability_rel_margin: 0.2    # Unterschiede der Kostenstreuung unter 20 % zählen als gleich
+wallclock_rel_margin: 0.5    # Unterschiede der Laufzeit unter 50 % zählen als gleich
+tie_break: SACLag            # bei Gleichstand
