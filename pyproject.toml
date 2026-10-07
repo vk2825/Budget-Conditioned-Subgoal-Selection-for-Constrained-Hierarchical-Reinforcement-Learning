@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chrl"
+version = "0.1.0"
+description = "Budget-conditioned subgoal selection for constrained hierarchical reinforcement learning"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "numpy==1.23.5",
+    "gymnasium==0.28.1",
+    "safety-gymnasium==1.0.0",
+    "mujoco==2.3.3",
+    "torch==2.14.1",
+    "pyyaml",
+    "pandas",
+    "scipy",
+    "matplotlib",
+    "wandb",
+]
+
+[project.optional-dependencies]
+reference = ["omnisafe==0.5.0"]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/chrl"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
