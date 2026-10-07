@@ -6,3 +6,4 @@ min_seeds_feasible: 4        # so viele von 5 Seeds müssen das Constraint erfü
 stability_rel_margin: 0.2    # Unterschiede der Kostenstreuung unter 20 % zählen als gleich
 wallclock_rel_margin: 0.5    # Unterschiede der Laufzeit unter 50 % zählen als gleich
 tie_break: SACLag            # bei Gleichstand
+pid_cv_threshold: 0.5        # Multiplikator-Streuung relativ zum Mittelwert, ab der PID-Varianten ergänzt werden

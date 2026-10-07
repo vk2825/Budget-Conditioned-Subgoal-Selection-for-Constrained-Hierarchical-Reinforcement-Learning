@@ -18,6 +18,10 @@ def main() -> None:
     p.add_argument("--runs-dir", type=Path, required=True)
     p.add_argument("--max-parallel", type=int, default=6)
     p.add_argument("--steps", type=int, default=1_000_000)
+    p.add_argument(
+        "--steps-per-epoch", type=int, default=20_000,
+        help="Epochengröße für beide Algorithmen. Gleich groß, damit die Streuung der Epochenmittel vergleichbar ist.",
+    )
     args = p.parse_args()
 
     runs = expand_matrix(yaml.safe_load(args.config.read_text(encoding="utf-8")))
@@ -29,13 +33,19 @@ def main() -> None:
             "--algo", spec.system,
             "--seed", str(spec.seed),
             "--steps", str(args.steps),
+            "--steps-per-epoch", str(args.steps_per_epoch),
             "--budget", str(spec.budget),
             "--episode-len", str(spec.episode_len),
             "--run-dir", str(run_dir),
             "--config", str(args.base_config),
         ]
 
-    results = run_all(runs, command_for, args.runs_dir, max_parallel=args.max_parallel)
+    def fingerprint(spec):
+        return f"steps={args.steps};epoch={args.steps_per_epoch};budget={spec.budget:g};T={spec.episode_len}"
+
+    results = run_all(
+        runs, command_for, args.runs_dir, max_parallel=args.max_parallel, fingerprint=fingerprint
+    )
     for run_id, state in results.items():
         print(run_id, state)
     sys.exit(1 if "failed" in results.values() else 0)

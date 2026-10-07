@@ -2,6 +2,7 @@
 
 Dieses Modul importiert OmniSafe bewusst nicht, damit es ohne die optionale Gruppe `reference` testbar bleibt.
 """
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -43,7 +44,7 @@ def build_omnisafe_cfgs(
 def summarize_progress(progress_csv: Path, budget: float) -> dict:
     """Kennzahlen aus OmniSafes `progress.csv` (Trainingsmetriken, NaN-Zeilen werden ignoriert)."""
     df = pd.read_csv(progress_csv)
-    k = max(1, len(df) // 5)
+    k = max(2, len(df) // 5)  # mindestens zwei Zeilen, sonst ist die Streuung nicht definiert
     tail = df.tail(k)
     total_steps = float(df["TotalEnvSteps"].iloc[-1])
     wall_s = float(df["Time/Total"].iloc[-1])
@@ -53,8 +54,34 @@ def summarize_progress(progress_csv: Path, budget: float) -> dict:
         "cost_std_last_fifth": float(tail["Metrics/EpCost"].std(ddof=1)),
         "multiplier_mean_last_fifth": float(tail["Metrics/LagrangeMultiplier"].mean()),
         "multiplier_std_last_fifth": float(tail["Metrics/LagrangeMultiplier"].std(ddof=1)),
-        "steps_per_s": total_steps / wall_s,
+        "steps_per_s": total_steps / wall_s if wall_s > 0 else float("nan"),
         "wall_s": wall_s,
         "total_steps": int(total_steps),
         "budget": budget,
     }
+
+
+_FINITE_KEYS = (
+    "final_return",
+    "final_cost",
+    "cost_std_last_fifth",
+    "multiplier_mean_last_fifth",
+    "multiplier_std_last_fifth",
+    "steps_per_s",
+    "wall_s",
+)
+
+
+def validate_summary(summary: dict, expected_steps: int) -> list[str]:
+    """Gründe, warum eine Zusammenfassung nicht als gültiger Lauf zählt (leere Liste = gültig)."""
+    problems = []
+    for key in _FINITE_KEYS:
+        try:
+            ok = math.isfinite(float(summary[key]))
+        except (KeyError, TypeError, ValueError):
+            ok = False
+        if not ok:
+            problems.append(f"{key} ist nicht endlich oder fehlt ({summary.get(key)!r})")
+    if summary.get("total_steps", 0) < expected_steps:
+        problems.append(f"nur {summary.get('total_steps')} von {expected_steps} Schritten trainiert")
+    return problems

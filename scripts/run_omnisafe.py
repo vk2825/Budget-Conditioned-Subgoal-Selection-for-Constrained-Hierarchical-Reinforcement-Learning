@@ -9,7 +9,7 @@ from pathlib import Path
 
 from chrl.config import load_config
 from chrl.launch.matrix import RunSpec
-from chrl.omni.runner import build_omnisafe_cfgs, summarize_progress
+from chrl.omni.runner import build_omnisafe_cfgs, summarize_progress, validate_summary
 from chrl.runinfo import collect_run_info, write_run_info
 
 REPO = Path(__file__).resolve().parents[1]
@@ -73,7 +73,14 @@ def main() -> None:
         "algo": args.algo,
         "seed": args.seed,
     }
-    (args.run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    problems = validate_summary(summary, args.steps)
+    if problems:
+        # Zur Spurensuche aufheben, aber nicht als gültiges Ergebnis ablegen: Der Lauf gilt als fehlgeschlagen.
+        (args.run_dir / "summary.invalid.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        sys.exit("Ungültige Zusammenfassung, Lauf gilt als fehlgeschlagen: " + "; ".join(problems))
+    (args.run_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8"
+    )
     print(f"RESULT {json.dumps(summary)}")
 
 
