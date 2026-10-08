@@ -23,6 +23,10 @@ def main() -> None:
         "--steps-per-epoch", type=int, default=20_000,
         help="Epochengröße für beide Algorithmen. Gleich groß, damit die Streuung der Epochenmittel vergleichbar ist.",
     )
+    p.add_argument(
+        "--lambda-lr", type=float, default=None,
+        help="Lernrate des Lagrange-Multiplikators für alle Läufe der Matrix (Standard: OmniSafes Wert).",
+    )
     args = p.parse_args()
 
     runs = expand_matrix(yaml.safe_load(args.config.read_text(encoding="utf-8")))
@@ -40,10 +44,12 @@ def main() -> None:
             "--episode-len", str(spec.episode_len),
             "--run-dir", str(run_dir),
             "--config", str(args.base_config),
-        ] + ([] if warmup is None else ["--warmup-epochs", str(warmup)])
+        ] + ([] if warmup is None else ["--warmup-epochs", str(warmup)]) + (
+            [] if args.lambda_lr is None else ["--lambda-lr", repr(args.lambda_lr)]
+        )
 
     def fingerprint(spec):
-        return pilot_fingerprint(spec, args.steps, args.steps_per_epoch)
+        return pilot_fingerprint(spec, args.steps, args.steps_per_epoch, args.lambda_lr)
 
     results = run_all(
         runs, command_for, args.runs_dir, max_parallel=args.max_parallel, fingerprint=fingerprint

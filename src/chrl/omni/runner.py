@@ -23,11 +23,15 @@ def warmup_epochs_for(algo: str, steps_per_epoch: int) -> int | None:
     return max(1, round(OMNISAFE_WARMUP_STEPS / steps_per_epoch))
 
 
-def pilot_fingerprint(spec: RunSpec, steps: int, steps_per_epoch: int) -> str:
+def pilot_fingerprint(spec: RunSpec, steps: int, steps_per_epoch: int, lambda_lr: float | None = None) -> str:
     """Parameter, an denen der Launcher erkennt, ob ein fertiger Lauf noch gilt."""
     fp = f"steps={steps};epoch={steps_per_epoch};budget={spec.budget:g};T={spec.episode_len}"
     warmup = warmup_epochs_for(spec.system, steps_per_epoch)
-    return fp if warmup is None else f"{fp};warmup={warmup}"
+    if warmup is not None:
+        fp += f";warmup={warmup}"
+    if lambda_lr is not None:
+        fp += f";lambda_lr={lambda_lr:g}"
+    return fp
 
 
 def build_omnisafe_cfgs(
@@ -36,8 +40,9 @@ def build_omnisafe_cfgs(
     run_dir: Path,
     total_steps: int,
     algo_overrides: dict | None = None,
+    lagrange_overrides: dict | None = None,
 ) -> dict:
-    """`custom_cfgs` für `omnisafe.Agent`. Ohne `algo_overrides` gelten OmniSafes Standardwerte."""
+    """`custom_cfgs` für `omnisafe.Agent`. Ohne Overrides gelten OmniSafes Standardwerte."""
     wandb = cfg.get("wandb", {})
     cfgs = {
         "seed": spec.seed,
@@ -48,7 +53,7 @@ def build_omnisafe_cfgs(
             "vector_env_nums": 1,
             "parallel": 1,
         },
-        "lagrange_cfgs": {"cost_limit": spec.budget},
+        "lagrange_cfgs": {"cost_limit": spec.budget, **(lagrange_overrides or {})},
         "logger_cfgs": {
             "use_wandb": bool(wandb.get("enabled", False)),
             "wandb_project": wandb.get("project", "bachelor"),

@@ -36,6 +36,7 @@ def main() -> None:
     p.add_argument("--steps-per-epoch", type=int, default=None)
     p.add_argument("--start-learning-steps", type=int, default=None)
     p.add_argument("--warmup-epochs", type=int, default=None)
+    p.add_argument("--lambda-lr", type=float, default=None)
     args = p.parse_args()
 
     if args.episode_len != 1000:
@@ -55,7 +56,8 @@ def main() -> None:
         }.items()
         if value is not None
     }
-    cfgs = build_omnisafe_cfgs(spec, cfg, args.run_dir, args.steps, overrides or None)
+    lagrange = None if args.lambda_lr is None else {"lambda_lr": args.lambda_lr}
+    cfgs = build_omnisafe_cfgs(spec, cfg, args.run_dir, args.steps, overrides or None, lagrange)
 
     wandb = cfg.get("wandb", {})
     if wandb.get("enabled"):

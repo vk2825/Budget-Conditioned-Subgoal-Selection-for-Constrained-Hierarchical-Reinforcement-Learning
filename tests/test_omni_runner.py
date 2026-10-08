@@ -65,6 +65,20 @@ def test_fingerprint_unchanged_for_on_policy_and_includes_warmup_for_off_policy(
     assert pilot_fingerprint(sac, 1_000_000, 20_000) == "steps=1000000;epoch=20000;budget=25;T=1000;warmup=10"
 
 
+def test_lambda_lr_override_lands_in_lagrange_cfgs(tmp_path):
+    cfgs = build_omnisafe_cfgs(_spec("SACLag", budget=25.0), CFG, tmp_path, 3000, lagrange_overrides={"lambda_lr": 2e-6})
+    assert cfgs["lagrange_cfgs"] == {"cost_limit": 25.0, "lambda_lr": 2e-6}
+    default = build_omnisafe_cfgs(_spec("SACLag", budget=25.0), CFG, tmp_path, 3000)
+    assert default["lagrange_cfgs"] == {"cost_limit": 25.0}
+
+
+def test_fingerprint_includes_lambda_lr_only_when_set():
+    sac = RunSpec("SACLag_B25_T1000_s0", "SACLag", 25.0, 1000, 0)
+    base = "steps=1000000;epoch=20000;budget=25;T=1000;warmup=10"
+    assert pilot_fingerprint(sac, 1_000_000, 20_000, lambda_lr=None) == base
+    assert pilot_fingerprint(sac, 1_000_000, 20_000, lambda_lr=2e-6) == base + ";lambda_lr=2e-06"
+
+
 def _write_progress(tmp_path, ret, cost, mult):
     n = len(ret)
     df = pd.DataFrame(
