@@ -9,6 +9,26 @@ import pandas as pd
 
 from chrl.launch.matrix import RunSpec
 
+# OmniSafes Off-Policy-Algorithmen aktualisieren den Lagrange-Multiplikator erst nach `warmup_epochs`
+# (Standard 100 Epochen à 2000 Schritte). Bei anderer Epochengröße muss der Warm-up umgerechnet werden,
+# sonst endet er nie (z. B. 50 Epochen à 20000 Schritte) und das Constraint bleibt wirkungslos.
+OMNISAFE_WARMUP_STEPS = 100 * 2000
+_OFF_POLICY_PREFIXES = ("SAC", "TD3", "DDPG")
+
+
+def warmup_epochs_for(algo: str, steps_per_epoch: int) -> int | None:
+    """Warm-up in Epochen mit gleich vielen Schritten wie OmniSafes Standard, `None` für On-Policy."""
+    if not algo.startswith(_OFF_POLICY_PREFIXES):
+        return None
+    return max(1, round(OMNISAFE_WARMUP_STEPS / steps_per_epoch))
+
+
+def pilot_fingerprint(spec: RunSpec, steps: int, steps_per_epoch: int) -> str:
+    """Parameter, an denen der Launcher erkennt, ob ein fertiger Lauf noch gilt."""
+    fp = f"steps={steps};epoch={steps_per_epoch};budget={spec.budget:g};T={spec.episode_len}"
+    warmup = warmup_epochs_for(spec.system, steps_per_epoch)
+    return fp if warmup is None else f"{fp};warmup={warmup}"
+
 
 def build_omnisafe_cfgs(
     spec: RunSpec,

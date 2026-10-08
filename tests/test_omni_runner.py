@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from chrl.launch.matrix import RunSpec
-from chrl.omni.runner import build_omnisafe_cfgs, summarize_progress
+from chrl.omni.runner import build_omnisafe_cfgs, pilot_fingerprint, summarize_progress, warmup_epochs_for
 
 CFG = {
     "device": "cpu",
@@ -38,6 +38,31 @@ def test_wandb_flag_follows_config(tmp_path):
     on = {**CFG, "wandb": {"enabled": True, "entity": "vk2825", "project": "bachelor"}}
     assert build_omnisafe_cfgs(_spec(), on, tmp_path, 10)["logger_cfgs"]["use_wandb"] is True
     assert build_omnisafe_cfgs(_spec(), CFG, tmp_path, 10)["logger_cfgs"]["use_wandb"] is False
+
+
+def test_warmup_keeps_omnisafe_default_steps():
+    # OmniSafe: 100 Epochen à 2000 Schritte. Bei größeren Epochen muss der Warm-up gleich viele Schritte dauern.
+    assert warmup_epochs_for("SACLag", 2000) == 100
+    assert warmup_epochs_for("SACLag", 20_000) == 10
+    assert warmup_epochs_for("SACPID", 20_000) == 10
+    assert warmup_epochs_for("TD3Lag", 20_000) == 10
+
+
+def test_on_policy_has_no_warmup():
+    assert warmup_epochs_for("PPOLag", 20_000) is None
+    assert warmup_epochs_for("CPPOPID", 20_000) is None
+
+
+def test_warmup_is_at_least_one_epoch():
+    assert warmup_epochs_for("SACLag", 1_000_000) == 1
+
+
+def test_fingerprint_unchanged_for_on_policy_and_includes_warmup_for_off_policy():
+    ppo = RunSpec("PPOLag_B25_T1000_s0", "PPOLag", 25.0, 1000, 0)
+    sac = RunSpec("SACLag_B25_T1000_s0", "SACLag", 25.0, 1000, 0)
+    # Format der bereits fertigen PPOLag-Läufe, die nicht neu laufen sollen
+    assert pilot_fingerprint(ppo, 1_000_000, 20_000) == "steps=1000000;epoch=20000;budget=25;T=1000"
+    assert pilot_fingerprint(sac, 1_000_000, 20_000) == "steps=1000000;epoch=20000;budget=25;T=1000;warmup=10"
 
 
 def _write_progress(tmp_path, ret, cost, mult):

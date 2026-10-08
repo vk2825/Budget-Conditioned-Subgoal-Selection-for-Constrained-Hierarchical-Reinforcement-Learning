@@ -35,6 +35,7 @@ def main() -> None:
     p.add_argument("--config", type=Path, default=REPO / "configs" / "base.yaml")
     p.add_argument("--steps-per-epoch", type=int, default=None)
     p.add_argument("--start-learning-steps", type=int, default=None)
+    p.add_argument("--warmup-epochs", type=int, default=None)
     args = p.parse_args()
 
     if args.episode_len != 1000:
@@ -50,6 +51,7 @@ def main() -> None:
         for key, value in {
             "steps_per_epoch": args.steps_per_epoch,
             "start_learning_steps": args.start_learning_steps,
+            "warmup_epochs": args.warmup_epochs,
         }.items()
         if value is not None
     }

@@ -7,6 +7,7 @@ import yaml
 
 from chrl.launch.launcher import run_all
 from chrl.launch.matrix import expand_matrix
+from chrl.omni.runner import pilot_fingerprint, warmup_epochs_for
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -27,6 +28,7 @@ def main() -> None:
     runs = expand_matrix(yaml.safe_load(args.config.read_text(encoding="utf-8")))
 
     def command_for(spec, run_dir):
+        warmup = warmup_epochs_for(spec.system, args.steps_per_epoch)
         return [
             sys.executable,
             str(REPO / "scripts" / "run_omnisafe.py"),
@@ -38,10 +40,10 @@ def main() -> None:
             "--episode-len", str(spec.episode_len),
             "--run-dir", str(run_dir),
             "--config", str(args.base_config),
-        ]
+        ] + ([] if warmup is None else ["--warmup-epochs", str(warmup)])
 
     def fingerprint(spec):
-        return f"steps={args.steps};epoch={args.steps_per_epoch};budget={spec.budget:g};T={spec.episode_len}"
+        return pilot_fingerprint(spec, args.steps, args.steps_per_epoch)
 
     results = run_all(
         runs, command_for, args.runs_dir, max_parallel=args.max_parallel, fingerprint=fingerprint
