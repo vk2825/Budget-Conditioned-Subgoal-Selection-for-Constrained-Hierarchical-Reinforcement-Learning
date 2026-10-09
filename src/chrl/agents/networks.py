@@ -1,0 +1,63 @@
+"""Netze des SAC-Agenten, gleich aufgebaut wie in OmniSafe 0.5.0 (`gaussian_sac_actor`, `q_critic`)."""
+import math
+from collections.abc import Sequence
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+_ACTIVATIONS = {"relu": nn.ReLU, "tanh": nn.Tanh}
+_LOG_STD_MIN, _LOG_STD_MAX = -20.0, 2.0
+_ACTION_CLIP = 1.0 - 1e-6  # vor atanh, sonst wird die Log-Wahrscheinlichkeit unendlich
+
+
+def mlp(sizes: Sequence[int], activation: str = "relu") -> nn.Sequential:
+    """Vollständig verbundenes Netz, Aktivierung nach jeder Schicht außer der letzten, Kaiming-uniform-Gewichte."""
+    layers: list[nn.Module] = []
+    for i in range(len(sizes) - 1):
+        layer = nn.Linear(sizes[i], sizes[i + 1])
+        nn.init.kaiming_uniform_(layer.weight, a=math.sqrt(5))
+        layers.append(layer)
+        if i < len(sizes) - 2:
+            layers.append(_ACTIVATIONS[activation]())
+    return nn.Sequential(*layers)
+
+
+class GaussianActor(nn.Module):
+    """Gauß-Policy mit Tanh-Begrenzung; ein Netz liefert Mittelwert und log_std."""
+
+    def __init__(self, obs_dim: int, act_dim: int, hidden: Sequence[int], activation: str = "relu"):
+        super().__init__()
+        self.net = mlp([obs_dim, *hidden, 2 * act_dim], activation)
+
+    def _dist(self, obs: torch.Tensor) -> torch.distributions.Normal:
+        mean, log_std = self.net(obs).chunk(2, dim=-1)
+        return torch.distributions.Normal(mean, log_std.clamp(_LOG_STD_MIN, _LOG_STD_MAX).exp())
+
+    @staticmethod
+    def _logp(dist: torch.distributions.Normal, raw: torch.Tensor) -> torch.Tensor:
+        # Dichte vor Tanh minus Korrektur log(1 - tanh(raw)^2), numerisch stabile Form wie in OmniSafe
+        correction = 2 * (math.log(2.0) - raw - F.softplus(-2 * raw))
+        return (dist.log_prob(raw) - correction).sum(dim=-1)
+
+    def sample(self, obs: torch.Tensor, deterministic: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """Aktion in (-1, 1) und ihre Log-Wahrscheinlichkeit (Summe über die Aktionsdimensionen)."""
+        dist = self._dist(obs)
+        raw = dist.mean if deterministic else dist.rsample()
+        return torch.tanh(raw), self._logp(dist, raw)
+
+    def log_prob(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        """Log-Wahrscheinlichkeit einer gespeicherten Aktion unter der aktuellen Policy."""
+        raw = torch.atanh(action.clamp(-_ACTION_CLIP, _ACTION_CLIP))
+        return self._logp(self._dist(obs), raw)
+
+
+class QNet(nn.Module):
+    """Q(s, a): Beobachtung und Aktion werden aneinandergehängt."""
+
+    def __init__(self, obs_dim: int, act_dim: int, hidden: Sequence[int], activation: str = "relu"):
+        super().__init__()
+        self.net = mlp([obs_dim + act_dim, *hidden, 1], activation)
+
+    def forward(self, obs: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([obs, act], dim=-1)).squeeze(-1)
