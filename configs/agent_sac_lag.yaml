@@ -1,0 +1,19 @@
+# SAC-Lagrangian wie OmniSafe 0.5.0 SACLag, Abschnitt SafetyPointGoal1-v0.
+# Multiplikator: lambda_lr 2e-6 pro Umgebungsschritt (G1, Entscheidungsprotokoll Eintrag 30).
+hidden_sizes: [256, 256]
+activation: relu
+gamma: 0.99
+polyak: 0.005
+batch_size: 256
+buffer_size: 1000000
+start_learning_steps: 10000
+policy_delay: 2
+alpha: 1.0e-5            # fest, kein Auto-Alpha
+actor_lr: 5.0e-6
+critic_lr: 1.0e-3
+max_grad_norm: 40
+lambda_init: 0.0
+lambda_lr: 2.0e-6
+warmup_steps: 200000     # Multiplikator wird erst danach aktualisiert
+cost_window: 50          # Jc = Mittel der letzten 50 abgeschlossenen Trainingsepisoden
+steps_per_epoch: 20000
