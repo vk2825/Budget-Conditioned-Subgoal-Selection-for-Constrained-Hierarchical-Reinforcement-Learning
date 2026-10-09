@@ -97,6 +97,14 @@ def test_without_cost_has_no_cost_critic_and_lambda_is_ignored():
     assert torch.equal(_actor(a), _actor(b))
 
 
+def test_cost_blind_agent_needs_no_cost_field_but_cost_agent_does():
+    batch = _batch()
+    del batch["cost"]
+    SACAgent(_cfg(), OBS_DIM, ACT_DIM, use_cost=False, seed=0).update(batch, 0.0)
+    with pytest.raises(KeyError):
+        SACAgent(_cfg(), OBS_DIM, ACT_DIM, use_cost=True, seed=0).update(batch, 0.0)
+
+
 def test_update_returns_finite_losses_with_expected_keys():
     agent = SACAgent(_cfg(), OBS_DIM, ACT_DIM, use_cost=True, seed=0)
     first = agent.update(_batch(), 0.0)

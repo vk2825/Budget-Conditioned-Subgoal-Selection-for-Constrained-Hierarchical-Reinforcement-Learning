@@ -47,9 +47,8 @@ class SACAgent:
     # ----- Update -----
     def update(self, batch: dict[str, torch.Tensor], lam: float) -> dict[str, float]:
         cfg = self.cfg
-        obs, act, reward, cost, done, next_obs = (
-            batch[key] for key in ("obs", "act", "reward", "cost", "done", "next_obs")
-        )
+        obs, act, reward, done, next_obs = (batch[key] for key in ("obs", "act", "reward", "done", "next_obs"))
+        cost = batch["cost"] if self.use_cost else None  # das kostenblinde Low-Level speichert keine Kosten
         for name, value in batch.items():
             if not torch.isfinite(value).all():
                 raise FloatingPointError(f"Batch-Feld {name} enthält nicht endliche Werte")
