@@ -25,3 +25,12 @@ def expand_matrix(cfg: dict) -> list[RunSpec]:
         duplicates = sorted({i for i in ids if ids.count(i) > 1})
         raise ValueError(f"Doppelte run_id in der Matrix, die Läufe würden sich überschreiben: {duplicates}")
     return runs
+
+
+def steps_for(cfg: dict, system: str, default: int) -> int:
+    """Trainingsschritte für ein System: optionales `steps: {system: n}` in der Konfiguration, sonst `default`."""
+    steps = cfg.get("steps", {})
+    unknown = sorted(set(steps) - set(cfg["systems"]))
+    if unknown:
+        raise ValueError(f"`steps` nennt Systeme, die nicht in `systems` stehen: {unknown}")
+    return int(steps.get(system, default))

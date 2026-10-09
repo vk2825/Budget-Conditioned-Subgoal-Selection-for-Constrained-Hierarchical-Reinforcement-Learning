@@ -2,7 +2,9 @@ from pathlib import Path
 
 import yaml
 
-from chrl.launch.matrix import RunSpec, expand_matrix
+import pytest
+
+from chrl.launch.matrix import RunSpec, expand_matrix, steps_for
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
@@ -28,3 +30,25 @@ def test_pilot_has_10_runs():
     assert len(runs) == 10
     assert {r.system for r in runs} == {"PPOLag", "SACLag"}
     assert "PPOLag_B25_T1000_s4" in {r.run_id for r in runs}
+
+
+def test_steps_per_system_override_default():
+    cfg = {"systems": ["PPOLag", "SACLag"], "steps": {"PPOLag": 10_000_000}}
+    assert steps_for(cfg, "PPOLag", 1_000_000) == 10_000_000
+    assert steps_for(cfg, "SACLag", 1_000_000) == 1_000_000
+    assert steps_for({"systems": ["PPOLag"]}, "PPOLag", 1_000_000) == 1_000_000
+
+
+def test_steps_for_unknown_system_is_rejected():
+    # Ein Tippfehler im Systemnamen würde sonst still die Standard-Schrittzahl verwenden
+    with pytest.raises(ValueError):
+        steps_for({"systems": ["PPOLag"], "steps": {"PPOlag": 10}}, "PPOLag", 1)
+
+
+def test_control_long_matrix():
+    cfg = _load("control_long.yaml")
+    runs = expand_matrix(cfg)
+    assert len(runs) == 10
+    assert [r.system for r in runs[:5]] == ["PPOLag"] * 5  # PPOLag zuerst, die zwei wartenden Läufe sind SACLag
+    assert steps_for(cfg, "PPOLag", 1) == 10_000_000
+    assert steps_for(cfg, "SACLag", 1) == 3_000_000
