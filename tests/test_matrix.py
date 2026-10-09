@@ -45,10 +45,10 @@ def test_steps_for_unknown_system_is_rejected():
         steps_for({"systems": ["PPOLag"], "steps": {"PPOlag": 10}}, "PPOLag", 1)
 
 
-def test_control_long_matrix():
-    cfg = _load("control_long.yaml")
-    runs = expand_matrix(cfg)
-    assert len(runs) == 10
-    assert [r.system for r in runs[:5]] == ["PPOLag"] * 5  # PPOLag zuerst, die zwei wartenden Läufe sind SACLag
-    assert steps_for(cfg, "PPOLag", 1) == 10_000_000
-    assert steps_for(cfg, "SACLag", 1) == 3_000_000
+@pytest.mark.parametrize(
+    ("name", "system"), [("pilot_saclag_default_3m.yaml", "SACLag"), ("pilot_ppolag_10m.yaml", "PPOLag")]
+)
+def test_control_matrices_have_five_seeds_of_one_system(name, system):
+    runs = expand_matrix(_load(name))
+    assert [r.system for r in runs] == [system] * 5
+    assert {r.budget for r in runs} == {25.0}
