@@ -46,7 +46,12 @@ def test_steps_for_unknown_system_is_rejected():
 
 
 @pytest.mark.parametrize(
-    ("name", "system"), [("pilot_saclag_default_3m.yaml", "SACLag"), ("pilot_ppolag_10m.yaml", "PPOLag")]
+    ("name", "system"),
+    [
+        ("pilot_saclag_default_3m.yaml", "SACLag"),
+        ("pilot_saclag_default_10m.yaml", "SACLag"),
+        ("pilot_ppolag_10m.yaml", "PPOLag"),
+    ],
 )
 def test_control_matrices_have_five_seeds_of_one_system(name, system):
     runs = expand_matrix(_load(name))
