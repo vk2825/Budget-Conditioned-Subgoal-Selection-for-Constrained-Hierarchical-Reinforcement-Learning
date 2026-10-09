@@ -40,10 +40,18 @@ class GaussianActor(nn.Module):
         correction = 2 * (math.log(2.0) - raw - F.softplus(-2 * raw))
         return (dist.log_prob(raw) - correction).sum(dim=-1)
 
-    def sample(self, obs: torch.Tensor, deterministic: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-        """Aktion in (-1, 1) und ihre Log-Wahrscheinlichkeit (Summe über die Aktionsdimensionen)."""
+    def sample(
+        self, obs: torch.Tensor, deterministic: bool = False, generator: torch.Generator | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Aktion in (-1, 1) und ihre Log-Wahrscheinlichkeit (Summe über die Aktionsdimensionen).
+
+        Mit `generator` zieht der Agent aus seinem eigenen Zufallsstrom, der globale Zustand bleibt unberührt.
+        """
         dist = self._dist(obs)
-        raw = dist.mean if deterministic else dist.rsample()
+        if deterministic:
+            raw = dist.mean
+        else:
+            raw = dist.mean + dist.stddev * torch.randn(dist.mean.shape, generator=generator)
         return torch.tanh(raw), self._logp(dist, raw)
 
     def log_prob(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:

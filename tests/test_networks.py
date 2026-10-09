@@ -50,6 +50,17 @@ def test_log_prob_finite_at_boundary():
     assert torch.isfinite(actor.log_prob(obs, action)).all()
 
 
+def test_sample_with_generator_is_reproducible_and_leaves_global_rng_alone():
+    actor, obs = _actor(), torch.randn(8, 5)
+    first, second = torch.Generator().manual_seed(1), torch.Generator().manual_seed(1)
+    torch.manual_seed(123)
+    state = torch.get_rng_state()
+    a1, _ = actor.sample(obs, generator=first)
+    assert torch.equal(torch.get_rng_state(), state)
+    a2, _ = actor.sample(obs, generator=second)
+    assert torch.equal(a1, a2)
+
+
 def test_qnet_output_shape():
     torch.manual_seed(0)
     q = QNet(obs_dim=5, act_dim=2, hidden=(16, 16))
