@@ -1,0 +1,138 @@
+"""SAC-Agent mit optionalem Cost-Critic, Ablauf der Updates wie in OmniSafe 0.5.0 (`ddpg.py`, `sac.py`, `sac_lag.py`).
+
+Je `update`: Reward-Critic, Cost-Critic (nur mit `use_cost`), und jede `policy_delay`-te Aktualisierung ein Actor-Schritt
+mit anschließendem Polyak-Update der Ziel-Critics. Der Lagrange-Multiplikator liegt außerhalb und wird als `lam` übergeben.
+"""
+import copy
+import math
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.nn.utils import clip_grad_norm_
+
+from chrl.agents.config import AgentConfig
+from chrl.agents.networks import GaussianActor, QNet
+
+
+class SACAgent:
+    def __init__(self, cfg: AgentConfig, obs_dim: int, act_dim: int, use_cost: bool, seed: int):
+        self.cfg = cfg
+        self.use_cost = use_cost
+        self.update_count = 0
+        self._generator = torch.Generator().manual_seed(seed)
+        with torch.random.fork_rng(devices=[]):  # Initialisierung aus dem eigenen Seed, globaler Zustand bleibt unberührt
+            torch.manual_seed(seed)
+            self.actor = GaussianActor(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation)
+            self.reward_critics = nn.ModuleList(
+                [QNet(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation) for _ in range(2)]
+            )
+            # Der Cost-Critic entsteht zuletzt, damit Actor und Reward-Critics mit und ohne ihn gleich starten.
+            self.cost_critic = QNet(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation) if use_cost else None
+        self.target_reward_critics = copy.deepcopy(self.reward_critics).requires_grad_(False)
+        self.target_cost_critic = copy.deepcopy(self.cost_critic).requires_grad_(False) if use_cost else None
+
+        self._actor_opt = torch.optim.Adam(self.actor.parameters(), lr=cfg.actor_lr)
+        self._reward_opt = torch.optim.Adam(self.reward_critics.parameters(), lr=cfg.critic_lr)
+        self._cost_opt = torch.optim.Adam(self.cost_critic.parameters(), lr=cfg.critic_lr) if use_cost else None
+
+    # ----- Aktion -----
+    def act(self, obs: np.ndarray, deterministic: bool = False) -> np.ndarray:
+        with torch.no_grad():
+            tensor = torch.as_tensor(obs, dtype=torch.float32).unsqueeze(0)
+            action, _ = self.actor.sample(tensor, deterministic, self._generator)
+        return action[0].numpy().astype(np.float32)
+
+    # ----- Update -----
+    def update(self, batch: dict[str, torch.Tensor], lam: float) -> dict[str, float]:
+        cfg = self.cfg
+        obs, act, reward, cost, done, next_obs = (
+            batch[key] for key in ("obs", "act", "reward", "cost", "done", "next_obs")
+        )
+        for name, value in batch.items():
+            if not torch.isfinite(value).all():
+                raise FloatingPointError(f"Batch-Feld {name} enthält nicht endliche Werte")
+        self.update_count += 1
+        losses: dict[str, float] = {}
+
+        # Reward-Critic: zwei Netze, Ziel mit stochastischer Folgeaktion und Entropieterm
+        with torch.no_grad():
+            next_action, next_logp = self.actor.sample(next_obs, False, self._generator)
+            next_q = torch.min(*(c(next_obs, next_action) for c in self.target_reward_critics))
+            target_r = reward + cfg.gamma * (1 - done) * (next_q - cfg.alpha * next_logp)
+        loss_r = sum(F.mse_loss(c(obs, act), target_r) for c in self.reward_critics)
+        self._step(self._reward_opt, loss_r, self.reward_critics.parameters())
+        losses["loss_reward_critic"] = loss_r.item()
+
+        # Cost-Critic: ein Netz, Ziel mit deterministischer Folgeaktion
+        if self.use_cost:
+            with torch.no_grad():
+                next_det, _ = self.actor.sample(next_obs, True)
+                target_c = cost + cfg.gamma * (1 - done) * self.target_cost_critic(next_obs, next_det)
+            loss_c = F.mse_loss(self.cost_critic(obs, act), target_c)
+            self._step(self._cost_opt, loss_c, self.cost_critic.parameters())
+            losses["loss_cost_critic"] = loss_c.item()
+
+        # Actor jede policy_delay-te Aktualisierung, danach Polyak-Update der Ziel-Critics
+        if self.update_count % cfg.policy_delay == 0:
+            new_action, logp = self.actor.sample(obs, False, self._generator)
+            q = torch.min(*(c(obs, new_action) for c in self.reward_critics))
+            loss_pi = cfg.alpha * logp - q
+            if self.use_cost:
+                loss_pi = (loss_pi + lam * self.cost_critic(obs, new_action)) / (1 + lam)
+            loss_a = loss_pi.mean()
+            self._step(self._actor_opt, loss_a, self.actor.parameters())
+            losses["loss_actor"] = loss_a.item()
+            self._polyak(self.reward_critics, self.target_reward_critics)
+            if self.use_cost:
+                self._polyak(self.cost_critic, self.target_cost_critic)
+
+        bad = {k: v for k, v in losses.items() if not math.isfinite(v)}
+        if bad:
+            raise FloatingPointError(f"Nicht endliche Verluste: {bad}")
+        return losses
+
+    def _step(self, optimizer: torch.optim.Optimizer, loss: torch.Tensor, params) -> None:
+        optimizer.zero_grad()
+        loss.backward()
+        clip_grad_norm_(params, self.cfg.max_grad_norm)
+        optimizer.step()
+
+    def _polyak(self, online: nn.Module, target: nn.Module) -> None:
+        tau = self.cfg.polyak
+        with torch.no_grad():
+            for t, o in zip(target.parameters(), online.parameters()):
+                t.mul_(1 - tau).add_(o, alpha=tau)
+
+    # ----- Zustand -----
+    def state_dict(self) -> dict:
+        state = {
+            "actor": self.actor.state_dict(),
+            "reward_critics": self.reward_critics.state_dict(),
+            "target_reward_critics": self.target_reward_critics.state_dict(),
+            "actor_opt": self._actor_opt.state_dict(),
+            "reward_opt": self._reward_opt.state_dict(),
+            "update_count": self.update_count,
+            "generator": self._generator.get_state(),
+        }
+        if self.use_cost:
+            state.update(
+                cost_critic=self.cost_critic.state_dict(),
+                target_cost_critic=self.target_cost_critic.state_dict(),
+                cost_opt=self._cost_opt.state_dict(),
+            )
+        return state
+
+    def load_state_dict(self, state: dict) -> None:
+        self.actor.load_state_dict(state["actor"])
+        self.reward_critics.load_state_dict(state["reward_critics"])
+        self.target_reward_critics.load_state_dict(state["target_reward_critics"])
+        self._actor_opt.load_state_dict(state["actor_opt"])
+        self._reward_opt.load_state_dict(state["reward_opt"])
+        self.update_count = state["update_count"]
+        self._generator.set_state(state["generator"])
+        if self.use_cost:
+            self.cost_critic.load_state_dict(state["cost_critic"])
+            self.target_cost_critic.load_state_dict(state["target_cost_critic"])
+            self._cost_opt.load_state_dict(state["cost_opt"])
