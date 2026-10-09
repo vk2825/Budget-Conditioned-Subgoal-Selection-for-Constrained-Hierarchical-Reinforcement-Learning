@@ -49,6 +49,12 @@ class SACAgent:
         cfg = self.cfg
         obs, act, reward, done, next_obs = (batch[key] for key in ("obs", "act", "reward", "done", "next_obs"))
         cost = batch["cost"] if self.use_cost else None  # das kostenblinde Low-Level speichert keine Kosten
+        n = obs.shape[0]
+        for name, value in (("reward", reward), ("done", done), ("cost", cost)):
+            if value is not None and value.shape != (n,):  # (B, 1) würde in den MSE-Zielen still zu (B, B) broadcasten
+                raise ValueError(f"Batch-Feld {name} hat die Form {tuple(value.shape)}, erwartet ({n},)")
+        if not (math.isfinite(lam) and lam >= 0):
+            raise ValueError(f"lam muss endlich und >= 0 sein, ist {lam!r}")
         for name, value in batch.items():
             if not torch.isfinite(value).all():
                 raise FloatingPointError(f"Batch-Feld {name} enthält nicht endliche Werte")
@@ -75,12 +81,7 @@ class SACAgent:
 
         # Actor jede policy_delay-te Aktualisierung, danach Polyak-Update der Ziel-Critics
         if self.update_count % cfg.policy_delay == 0:
-            new_action, logp = self.actor.sample(obs, False, self._generator)
-            q = torch.min(*(c(obs, new_action) for c in self.reward_critics))
-            loss_pi = cfg.alpha * logp - q
-            if self.use_cost:
-                loss_pi = (loss_pi + lam * self.cost_critic(obs, new_action)) / (1 + lam)
-            loss_a = loss_pi.mean()
+            loss_a = self._actor_loss(obs, lam)
             self._step(self._actor_opt, loss_a, self.actor.parameters())
             losses["loss_actor"] = loss_a.item()
             self._polyak(self.reward_critics, self.target_reward_critics)
@@ -91,6 +92,15 @@ class SACAgent:
         if bad:
             raise FloatingPointError(f"Nicht endliche Verluste: {bad}")
         return losses
+
+    def _actor_loss(self, obs: torch.Tensor, lam: float) -> torch.Tensor:
+        """SAC: α·logπ − min Q. Mit Cost-Critic: (α·logπ − min Q + λ·Qc) / (1 + λ) wie OmniSafe SACLag."""
+        action, logp = self.actor.sample(obs, False, self._generator)
+        q = torch.min(*(c(obs, action) for c in self.reward_critics))
+        loss = self.cfg.alpha * logp - q
+        if self.use_cost:
+            loss = (loss + lam * self.cost_critic(obs, action)) / (1 + lam)
+        return loss.mean()
 
     def _step(self, optimizer: torch.optim.Optimizer, loss: torch.Tensor, params) -> None:
         optimizer.zero_grad()
@@ -121,7 +131,7 @@ class SACAgent:
                 target_cost_critic=self.target_cost_critic.state_dict(),
                 cost_opt=self._cost_opt.state_dict(),
             )
-        return state
+        return copy.deepcopy(state)  # Momentaufnahme, keine lebenden Verweise auf die Parameter
 
     def load_state_dict(self, state: dict) -> None:
         self.actor.load_state_dict(state["actor"])

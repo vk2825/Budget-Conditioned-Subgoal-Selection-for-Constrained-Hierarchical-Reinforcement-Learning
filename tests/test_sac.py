@@ -150,3 +150,54 @@ def test_state_dict_roundtrip_keeps_policy_and_update_count():
     obs = np.ones(OBS_DIM, dtype=np.float32)
     assert np.array_equal(a.act(obs, deterministic=True), b.act(obs, deterministic=True))
     assert b.update_count == a.update_count == 3
+
+
+def test_batch_shapes_are_checked():
+    agent = SACAgent(_cfg(), OBS_DIM, ACT_DIM, use_cost=True, seed=0)
+    for key in ("reward", "done", "cost"):
+        batch = _batch()
+        batch[key] = batch[key].unsqueeze(-1)  # (B, 1) statt (B,) würde still zu einer (B, B)-Matrix broadcasten
+        with pytest.raises(ValueError):
+            agent.update(batch, 0.0)
+
+
+def test_lambda_must_be_finite_and_non_negative():
+    agent = SACAgent(_cfg(), OBS_DIM, ACT_DIM, use_cost=True, seed=0)
+    for bad in (-0.5, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            agent.update(_batch(), bad)
+
+
+def test_state_dict_is_a_snapshot():
+    agent = SACAgent(_cfg(), OBS_DIM, ACT_DIM, use_cost=False, seed=0)
+    snapshot = agent.state_dict()
+    before = snapshot["actor"]["net.0.weight"].clone()
+    agent.update(_batch(), 0.0)
+    agent.update(_batch(), 0.0)  # zweiter Aufruf ändert den Actor
+    assert torch.equal(snapshot["actor"]["net.0.weight"], before)
+
+
+def test_agent_leaves_global_rng_alone():
+    torch.manual_seed(5)
+    np.random.seed(5)
+    torch_state, numpy_state = torch.get_rng_state(), np.random.get_state()[1].copy()
+    agent = SACAgent(_cfg(), OBS_DIM, ACT_DIM, use_cost=True, seed=0)
+    agent.act(np.zeros(OBS_DIM, dtype=np.float32))
+    agent.update(_batch(), 0.1)
+    agent.update(_batch(), 0.1)
+    assert torch.equal(torch.get_rng_state(), torch_state)
+    assert np.array_equal(np.random.get_state()[1], numpy_state)
+
+
+def test_actor_loss_divides_the_whole_loss_by_one_plus_lambda():
+    cfg = _cfg()
+    agent = SACAgent(cfg, OBS_DIM, ACT_DIM, use_cost=True, seed=0)
+    obs = _batch()["obs"]
+    state = agent._generator.get_state()
+    loss = agent._actor_loss(obs, 3.0)
+    generator = torch.Generator()
+    generator.set_state(state)
+    action, logp = agent.actor.sample(obs, False, generator)
+    q = torch.min(agent.reward_critics[0](obs, action), agent.reward_critics[1](obs, action))
+    expected = ((cfg.alpha * logp - q) + 3.0 * agent.cost_critic(obs, action)).mean() / 4.0
+    assert torch.allclose(loss, expected)

@@ -53,6 +53,8 @@ def run_segment(
 
     Das Low-Level ist kostenblind: In `on_low_transition` stehen nur obs, act, reward (intrinsisch), done und next_obs.
     """
+    if k < 1:
+        raise ValueError(f"Subziel-Intervall k muss mindestens 1 sein, ist {k}")
     act_dim = env.action_space.shape[0]
     obs = np.asarray(obs, dtype=float)
     goal = np.asarray(goal_ego, dtype=float)
@@ -75,6 +77,9 @@ def run_segment(
         else:
             action = low_agent.act(low_obs(obs, goal), deterministic=False)
         next_obs, reward, cost, terminated, truncated, info = env.step(action)
+        ends_episode = bool(terminated)
+        # Wie OmniSafe: nur ein echtes Ende ohne gleichzeitiges Zeitlimit schneidet den Bootstrap ab.
+        terminated = bool(terminated) and not bool(truncated)
         next_pose = info["pose"]
         next_goal = update_goal(goal, np.array(pose[:2]), pose[2], np.array(next_pose[:2]), next_pose[2])
         if on_low_transition is not None:
@@ -94,8 +99,8 @@ def run_segment(
         if truncated and i < k - 1:
             raise RuntimeError(f"Episode endete durch Zeitlimit nach {i + 1} von {k} Schritten des Segments")
         obs, pose, goal = np.asarray(next_obs, dtype=float), next_pose, next_goal
-        if terminated:
-            seg.terminated = True
+        if ends_episode:
+            seg.terminated = terminated
             break
     seg.budget_before = seg.budget_after + float(seg.costs[: seg.valid_len].sum())
     return seg

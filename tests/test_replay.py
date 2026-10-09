@@ -51,3 +51,14 @@ def test_sample_shapes_and_dtype():
 def test_sampling_from_empty_buffer_raises():
     with pytest.raises(ValueError):
         _scalar_buffer(4).sample(1)
+
+
+def test_add_rejects_wrong_shape_and_nonfinite_values():
+    buf = ReplayBuffer(4, {"x": (), "obs": (3,)}, 0)
+    with pytest.raises(ValueError):
+        buf.add(x=1.0, obs=1.0)  # Skalar würde sonst still in das Vektorfeld broadcasten
+    with pytest.raises(ValueError):
+        buf.add(x=1.0, obs=np.ones(2))
+    with pytest.raises(ValueError):
+        buf.add(x=float("nan"), obs=np.ones(3))
+    assert len(buf) == 0

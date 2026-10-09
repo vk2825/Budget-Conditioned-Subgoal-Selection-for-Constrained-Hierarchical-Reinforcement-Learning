@@ -24,3 +24,8 @@ def test_low_obs_appends_goal():
     result = low_obs(obs, goal)
     assert result.shape == (62,)
     assert np.array_equal(result[:60], obs) and np.array_equal(result[60:], goal)
+
+
+def test_scale_goal_rejects_nonfinite_action():
+    with pytest.raises(ValueError):
+        scale_goal(np.array([np.nan, 0.0]), radius=2.0)

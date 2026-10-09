@@ -19,8 +19,16 @@ class ReplayBuffer:
     def add(self, **values: np.ndarray | float) -> None:
         if set(values) != set(self._data):
             raise KeyError(f"Felder {sorted(values)} passen nicht zu {sorted(self._data)}")
+        checked = {}
         for name, value in values.items():
-            self._data[name][self._next] = value
+            array = np.asarray(value, dtype=np.float32)
+            if array.shape != self._data[name].shape[1:]:  # sonst broadcastet ein Skalar still in ein Vektorfeld
+                raise ValueError(f"Feld {name}: Form {array.shape}, erwartet {self._data[name].shape[1:]}")
+            if not np.isfinite(array).all():
+                raise ValueError(f"Feld {name} enthält nicht endliche Werte")
+            checked[name] = array
+        for name, array in checked.items():
+            self._data[name][self._next] = array
         self._next = (self._next + 1) % self.capacity
         self._size = min(self._size + 1, self.capacity)
 

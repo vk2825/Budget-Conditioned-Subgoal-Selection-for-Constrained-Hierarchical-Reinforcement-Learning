@@ -91,3 +91,14 @@ def test_random_actions_do_not_call_the_low_level_and_follow_rng():
     a = run_segment(FakeEnv(), None, **START, k=4, rng=np.random.default_rng(7), random_actions=True)
     b = run_segment(FakeEnv(), None, **START, k=4, rng=np.random.default_rng(7), random_actions=True)
     assert np.array_equal(a.acts, b.acts) and np.abs(a.acts).max() <= 1.0
+
+
+def test_terminated_together_with_truncated_still_bootstraps_like_omnisafe():
+    seen = []
+    seg = _run(FakeEnv(terminate_at=5, truncate_at=5), k=5, on_low_transition=seen.append)
+    assert seg.terminated is False and seen[-1]["done"] is False
+
+
+def test_k_must_be_positive():
+    with pytest.raises(ValueError):
+        _run(FakeEnv(), k=0)
