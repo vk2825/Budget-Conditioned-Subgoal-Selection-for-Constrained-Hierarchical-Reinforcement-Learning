@@ -1,0 +1,13 @@
+# Validierungsregel für den eigenen flachen SAC-Lagrangian-Lerner gegen die OmniSafe-Läufe.
+# Die Werte sind vor dem Validierungslauf festgelegt und committet (Vanessa, 2026-10-10).
+# Referenz: OmniSafe SACLag, lambda_lr 2e-6, 5 Seeds, 1 Mio Schritte (runs/pilot_saclag_lr2e-6).
+# Bestanden, wenn
+#   - die Bootstrap-Intervalle (1 - alpha) des Mittels über Seeds bei Return UND Kosten überlappen und
+#   - mindestens min_seeds_feasible eigene Seeds Endkosten <= budget + cost_tolerance haben und
+#   - alle erwarteten Läufe gültige Daten liefern.
+budget: 25.0
+cost_tolerance: 2.5       # Grenze 27,5, wie im Pilot (pilot_rule.yaml)
+min_seeds_feasible: 4     # von 5 Seeds
+n_boot: 10000
+alpha: 0.05
+bootstrap_seed: 0
