@@ -1,0 +1,9 @@
+# Regel für den Hierarchie-Check des Low-Levels (scripts/check_hierarchy.py).
+# Die Schwellen werden vor der Baseline-Probe festgelegt und committet, nicht nach Sicht der Ergebnisse.
+distances: [0.5, 1.0, 2.0]   # Entfernung des Subziels in Metern (Zielbereich der Hierarchie: Quadrat mit halber Kante 2.0)
+success_factor: 0.5          # Erfolg, wenn der Rest-Offset nach k Schritten höchstens diesen Anteil der Startentfernung beträgt
+n_goals: 100                 # Ziele je Entfernung (zufällige Richtung, eigener Reset-Seed)
+min_success:                 # Mindest-Erfolgsquote je Entfernung
+  0.5: 0.7
+  1.0: 0.5
+  2.0: 0.3
