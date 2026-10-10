@@ -26,7 +26,7 @@ def _or_nan(value: float | None) -> float:
     return math.nan if value is None else value
 
 
-def _check_schedule(cfg: AgentConfig, steps: int, allow_unconstrained: bool) -> int:
+def check_schedule(cfg: AgentConfig, steps: int, allow_unconstrained: bool) -> int:
     """Prüft Schrittzahl und Warm-up und gibt `warmup_epochs` zurück."""
     spe = cfg.steps_per_epoch
     if steps <= 0 or steps % spe:
@@ -62,7 +62,7 @@ def train_flat(
     Multiplikator in den Ergebnissen sichtbar ist.
     """
     spe = cfg.steps_per_epoch
-    warmup_epochs = _check_schedule(cfg, steps, allow_unconstrained)
+    warmup_epochs = check_schedule(cfg, steps, allow_unconstrained)
     run_dir.mkdir(parents=True, exist_ok=True)
     obs_dim, act_dim = env.observation_space.shape[0], env.action_space.shape[0]
     agent = SACAgent(cfg, obs_dim, act_dim, use_cost=True, seed=seed)

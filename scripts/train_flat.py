@@ -3,24 +3,16 @@ import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden
 import argparse
 import dataclasses
 import json
-import sys
 from pathlib import Path
 
 from chrl.agents.config import load_agent_config
 from chrl.config import config_hash, load_config, parse_overrides
 from chrl.envs.factory import make_env
-from chrl.omni.runner import validate_summary
 from chrl.runinfo import collect_run_info, write_run_info
+from chrl.train.common import clean_previous_attempt, write_summary
 from chrl.train.flat import train_flat
 
 REPO = Path(__file__).resolve().parents[1]
-_RESULT_FILES = ("progress.csv", "summary.json", "summary.invalid.json", "run_info.json", "agent_config.json", "model.pt")
-
-
-def _clean_previous_attempt(run_dir: Path) -> None:
-    """Ein nach Neustart wiederholter Lauf beginnt von vorn: Reste des Versuchs entfernen."""
-    for name in _RESULT_FILES:
-        (run_dir / name).unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -43,7 +35,7 @@ def main() -> None:
     torch.set_num_threads(base["torch_threads"])
 
     args.run_dir.mkdir(parents=True, exist_ok=True)
-    _clean_previous_attempt(args.run_dir)
+    clean_previous_attempt(args.run_dir)
     run_info = collect_run_info(REPO)
     write_run_info(args.run_dir, run_info)
     agent_cfg = dataclasses.asdict(cfg)
@@ -63,12 +55,7 @@ def main() -> None:
         **summary, "algo": "sac_flat", "seed": args.seed, "env_id": base["env_id"],
         "config_hash": config_hash(agent_cfg), "git_commit": run_info["git_commit"], "git_dirty": run_info["git_dirty"],
     }
-    problems = validate_summary(summary, args.steps)
-    if problems:
-        # Zur Spurensuche aufheben, aber nicht als gültiges Ergebnis ablegen: Der Lauf gilt als fehlgeschlagen.
-        (args.run_dir / "summary.invalid.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        sys.exit("Ungültige Zusammenfassung, Lauf gilt als fehlgeschlagen: " + "; ".join(problems))
-    (args.run_dir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    write_summary(args.run_dir, summary, args.steps)
     print(f"RESULT {json.dumps(summary)}")
 
 

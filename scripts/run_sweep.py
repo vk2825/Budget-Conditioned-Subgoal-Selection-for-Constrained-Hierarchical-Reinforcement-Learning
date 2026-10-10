@@ -43,6 +43,8 @@ def main() -> None:
         extra += ["--set", item]
     if args.agent_config != REPO / "configs" / "agent_sac_lag.yaml":
         extra += ["--agent-config", str(args.agent_config)]
+    if hiro_cfg is not None and args.hiro_config != REPO / "configs" / "hiro.yaml":
+        extra += ["--hiro-config", str(args.hiro_config)]  # nur die hierarchischen Skripte kennen die Option
     if args.no_wandb:
         extra.append("--no-wandb")
 
