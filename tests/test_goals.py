@@ -29,3 +29,11 @@ def test_low_obs_appends_goal():
 def test_scale_goal_rejects_nonfinite_action():
     with pytest.raises(ValueError):
         scale_goal(np.array([np.nan, 0.0]), radius=2.0)
+
+
+def test_clip_goal_limits_the_norm_batched_and_keeps_shorter_offsets():
+    from chrl.hiro.goals import clip_goal
+
+    clipped = clip_goal(np.array([[3.0, 4.0], [0.3, 0.4]]), radius=2.0)
+    assert clipped[0] == pytest.approx([1.2, 1.6]) and np.linalg.norm(clipped[0]) == pytest.approx(2.0)
+    assert clipped[1] == pytest.approx([0.3, 0.4])
