@@ -65,3 +65,21 @@ def test_qnet_output_shape():
     torch.manual_seed(0)
     q = QNet(obs_dim=5, act_dim=2, hidden=(16, 16))
     assert q(torch.randn(32, 5), torch.randn(32, 2)).shape == (32,)
+
+
+def test_layer_init_depends_only_on_seed_and_layer_shape_not_on_the_input_width():
+    # Baseline und CHRL unterscheiden sich nur in der Eingabebreite des High-Levels (60 gegen 61):
+    # alle späteren Schichten müssen bei gleichem Seed identisch starten.
+    narrow, wide = mlp([60, 16, 16, 4], seed=3), mlp([61, 16, 16, 4], seed=3)
+    assert narrow[0].weight.shape != wide[0].weight.shape
+    for index in (2, 4):  # Linear, ReLU, Linear, ReLU, Linear
+        assert torch.equal(narrow[index].weight, wide[index].weight)
+        assert torch.equal(narrow[index].bias, wide[index].bias)
+    assert not torch.equal(mlp([60, 16, 16, 4], seed=4)[2].weight, narrow[2].weight)
+
+
+def test_seeded_mlp_leaves_the_global_rng_alone():
+    torch.manual_seed(5)
+    state = torch.get_rng_state()
+    mlp([4, 8, 2], seed=1)
+    assert torch.equal(torch.get_rng_state(), state)

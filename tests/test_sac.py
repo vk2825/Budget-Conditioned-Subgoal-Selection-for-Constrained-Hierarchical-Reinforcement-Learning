@@ -201,3 +201,15 @@ def test_actor_loss_divides_the_whole_loss_by_one_plus_lambda():
     q = torch.min(agent.reward_critics[0](obs, action), agent.reward_critics[1](obs, action))
     expected = ((cfg.alpha * logp - q) + 3.0 * agent.cost_critic(obs, action)).mean() / 4.0
     assert torch.allclose(loss, expected)
+
+
+def test_agents_with_a_wider_input_share_all_later_layers():
+    cfg = _cfg()
+    narrow = SACAgent(cfg, 60, ACT_DIM, use_cost=True, seed=3)
+    wide = SACAgent(cfg, 61, ACT_DIM, use_cost=True, seed=3)
+    pairs = [(narrow.actor, wide.actor), (narrow.reward_critics[0], wide.reward_critics[0]),
+             (narrow.reward_critics[1], wide.reward_critics[1]), (narrow.cost_critic, wide.cost_critic)]
+    for a, b in pairs:
+        assert a.net[0].weight.shape != b.net[0].weight.shape
+        for index in (2, 4):
+            assert torch.equal(a.net[index].weight, b.net[index].weight)

@@ -84,3 +84,44 @@ def test_dry_run_prints_every_command_without_starting_anything(tmp_path):
     lines = [line for line in process.stdout.splitlines() if "train_flat.py" in line]
     assert len(lines) == 10 and all("--set lambda_lr=2e-6" in line for line in lines)
     assert not (tmp_path / "runs").exists()  # nichts angelegt, nichts gesperrt
+
+
+def test_fingerprint_contains_environment_and_code_version():
+    cfg = load_agent_config(CONFIGS / "agent_sac_lag.yaml")
+    reference = sweep_fingerprint(_spec(), 1, cfg, env_id="SafetyPointGoal1-v0", code_version="abc")
+    assert sweep_fingerprint(_spec(), 1, cfg, env_id="SafetyPointGoal2-v0", code_version="abc") != reference
+    assert sweep_fingerprint(_spec(), 1, cfg, env_id="SafetyPointGoal1-v0", code_version="abd") != reference
+
+
+def _git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def test_code_version_follows_src_and_scripts_only(tmp_path):
+    from chrl.launch.commands import code_version
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "a@b.c"), ("config", "user.name", "t")):
+        _git(repo, *args)
+    (repo / "src" / "a.py").write_text("x = 1\n")
+    (repo / "scripts" / "s.py").write_text("y = 1\n")
+    (repo / "README.md").write_text("a\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "one")
+    first = code_version(repo)
+    (repo / "README.md").write_text("b\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs")
+    assert code_version(repo) == first  # Dokumentation ändert die Version nicht
+    (repo / "src" / "a.py").write_text("x = 2\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "code")
+    second = code_version(repo)
+    assert second != first and not second.endswith("+dirty")
+    (repo / "src" / "a.py").write_text("x = 3\n")
+    assert code_version(repo) == second + "+dirty"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert code_version(plain) == "unbekannt"

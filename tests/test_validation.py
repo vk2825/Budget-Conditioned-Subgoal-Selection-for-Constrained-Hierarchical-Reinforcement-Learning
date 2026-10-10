@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -106,3 +107,17 @@ def test_registered_rule_values():
 def test_effect_sizes_are_reported():
     same = compare_to_reference(_frame("own", RETURNS, COSTS), _frame("ref", RETURNS, COSTS), RULE)
     assert same["effect"] == {"return_ratio": 1.0, "cost_difference": 0.0}
+
+
+def test_runs_with_another_agent_config_are_marked_as_mismatch(tmp_path):
+    from chrl.analysis.validation import check_run_config
+
+    frame = _frame("own", RETURNS, COSTS)
+    for run_id in frame["run_id"]:
+        (tmp_path / run_id).mkdir()
+        (tmp_path / run_id / "agent_config.json").write_text(json.dumps({"config_hash": "good"}), encoding="utf-8")
+    (tmp_path / frame["run_id"][1] / "agent_config.json").write_text(json.dumps({"config_hash": "other"}), encoding="utf-8")
+    (tmp_path / frame["run_id"][2] / "agent_config.json").unlink()
+    checked = check_run_config(frame, tmp_path, "good")
+    assert checked["status"].tolist() == ["ok", "mismatch", "mismatch", "ok", "ok"]
+    assert checked["final_return"].isna().tolist() == [False, True, True, False, False]

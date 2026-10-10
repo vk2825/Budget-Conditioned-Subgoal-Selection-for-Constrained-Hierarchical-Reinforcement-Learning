@@ -1,5 +1,5 @@
 # Validierungsregel für den eigenen flachen SAC-Lagrangian-Lerner gegen die OmniSafe-Läufe.
-# Die Werte sind vor dem Validierungslauf festgelegt und committet (Vanessa, 2026-10-10: Variante B mit 10 Seeds).
+# Die Werte sind vor dem Validierungslauf festgelegt und committet.
 # Referenz: OmniSafe SACLag, lambda_lr 2e-6, 5 Seeds, 1 Mio Schritte (runs/pilot_saclag_lr2e-6).
 # Eigene Läufe: 10 Seeds, 1 Mio Schritte. Bestanden, wenn
 #   - die Bootstrap-Intervalle (1 - alpha) des Mittels über Seeds bei Return UND Kosten überlappen und

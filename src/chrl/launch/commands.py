@@ -1,5 +1,6 @@
 """Befehle und Fingerabdrücke für Läufe der eigenen Systeme (flacher Lerner, Baseline, CHRL)."""
 import dataclasses
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -29,14 +30,37 @@ def command_for_system(
     return command + list(extra_args)
 
 
-def sweep_fingerprint(spec: RunSpec, steps: int, agent_cfg: AgentConfig, hiro_cfg: dict | None = None) -> str:
+def code_version(repo: Path) -> str:
+    """Stand des Codes (Verzeichnisse `src` und `scripts` im letzten Commit), mit `+dirty` bei nicht committeten Änderungen.
+
+    Dokumentation und Konfigurationen außerhalb davon ändern die Version nicht. Ohne Git: `unbekannt`.
+    """
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8")
+
+    try:
+        trees = git("rev-parse", "HEAD:src", "HEAD:scripts")
+        if trees.returncode != 0:
+            return "unbekannt"
+        changed = git("status", "--porcelain", "--", "src", "scripts").stdout.strip()
+    except OSError:
+        return "unbekannt"
+    version = "+".join(line[:8] for line in trees.stdout.split())
+    return version + ("+dirty" if changed else "")
+
+
+def sweep_fingerprint(
+    spec: RunSpec, steps: int, agent_cfg: AgentConfig, hiro_cfg: dict | None = None,
+    env_id: str = "", code_version: str = "",
+) -> str:
     """Parameter, an denen der Launcher erkennt, ob ein fertiger Lauf noch gilt.
 
-    Enthält den Hash der Hyperparameter, damit ein Lauf mit anderen `--set`-Werten nach einem Neustart nicht als
-    fertig übersprungen wird. Die Hierarchie-Konfiguration zählt nur für die hierarchischen Systeme.
+    Enthält den Hash der Hyperparameter, die Umgebung und den Code-Stand: Ein Lauf mit anderen `--set`-Werten, einer
+    anderen Umgebung oder geändertem Code wird nach einem Neustart nicht als fertig übersprungen. Die
+    Hierarchie-Konfiguration zählt nur für die hierarchischen Systeme.
     """
     parts = [
-        f"steps={steps}", f"budget={spec.budget:g}", f"T={spec.episode_len}",
+        f"steps={steps}", f"budget={spec.budget:g}", f"T={spec.episode_len}", f"env={env_id}", f"code={code_version}",
         f"agent={config_hash(dataclasses.asdict(agent_cfg))}",
     ]
     if spec.system in _HIERARCHICAL:

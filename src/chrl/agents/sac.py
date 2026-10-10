@@ -22,14 +22,16 @@ class SACAgent:
         self.use_cost = use_cost
         self.update_count = 0
         self._generator = torch.Generator().manual_seed(seed + 1_000_003)  # anderer Strom als die Initialisierung
-        with torch.random.fork_rng(devices=[]):  # Initialisierung aus dem eigenen Seed, globaler Zustand bleibt unberührt
-            torch.manual_seed(seed)
-            self.actor = GaussianActor(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation)
-            self.reward_critics = nn.ModuleList(
-                [QNet(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation) for _ in range(2)]
-            )
-            # Der Cost-Critic entsteht zuletzt, damit Actor und Reward-Critics mit und ohne ihn gleich starten.
-            self.cost_critic = QNet(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation) if use_cost else None
+        # Jedes Netz und jede Schicht startet aus einem eigenen Strom (Seed, Netz, Position): Agenten, die sich nur in
+        # der Eingabebreite unterscheiden, sind in allen späteren Schichten gleich, mit oder ohne Cost-Critic.
+        def net_seed(net_id: int) -> int:
+            return int(np.random.SeedSequence([seed, net_id]).generate_state(1)[0])
+
+        self.actor = GaussianActor(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation, net_seed(0))
+        self.reward_critics = nn.ModuleList(
+            [QNet(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation, net_seed(1 + i)) for i in range(2)]
+        )
+        self.cost_critic = QNet(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation, net_seed(3)) if use_cost else None
         self.target_reward_critics = copy.deepcopy(self.reward_critics).requires_grad_(False)
         self.target_cost_critic = copy.deepcopy(self.cost_critic).requires_grad_(False) if use_cost else None
 

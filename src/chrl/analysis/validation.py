@@ -1,9 +1,38 @@
 """Validierung des eigenen Lerners gegen die OmniSafe-Referenzläufe nach einer vorab festgelegten Regel."""
+import dataclasses
+import json
 import math
+from pathlib import Path
 
 import pandas as pd
 
+from chrl.agents.config import load_agent_config
 from chrl.analysis.metrics import bootstrap_ci
+from chrl.config import config_hash
+
+
+def expected_config_hash(agent_config_path: Path) -> str:
+    """Hash der festgelegten Hyperparameter, wie `train_flat.py` ihn in `agent_config.json` ablegt."""
+    return config_hash(dataclasses.asdict(load_agent_config(agent_config_path)))
+
+
+def check_run_config(df: pd.DataFrame, runs_dir: Path, expected_hash: str) -> pd.DataFrame:
+    """Läufe, deren `agent_config.json` fehlt oder einen anderen Hash trägt, zählen nicht (Status `mismatch`).
+
+    Verhindert, dass ein Lauf mit anderen `--set`-Werten im selben Ordner als Validierungslauf der festgelegten
+    Konfiguration durchgeht.
+    """
+    df = df.copy()
+    for index, row in df[df["status"] == "ok"].iterrows():
+        path = Path(runs_dir) / row["run_id"] / "agent_config.json"
+        try:
+            found = json.loads(path.read_text(encoding="utf-8")).get("config_hash")
+        except (OSError, ValueError):
+            found = None
+        if found != expected_hash:
+            df.loc[index, "status"] = "mismatch"
+            df.loc[index, ["final_return", "final_cost"]] = float("nan")
+    return df
 
 
 def _valid(df: pd.DataFrame) -> pd.DataFrame:
@@ -20,8 +49,9 @@ def _overlap(a: tuple[float, float], b: tuple[float, float]) -> bool:
 
 
 def compare_to_reference(own: pd.DataFrame, ref: pd.DataFrame, rule: dict) -> dict:
-    """Bestanden, wenn die Bootstrap-Intervalle des Mittels über Seeds bei Return und Kosten überlappen und
-    mindestens `min_seeds_feasible` eigene Seeds das Constraint (Endkosten <= budget + cost_tolerance) einhalten.
+    """Bestanden, wenn die Bootstrap-Intervalle des Mittels über Seeds bei Return und Kosten überlappen,
+    mindestens `min_feasible_fraction` der erwarteten eigenen Seeds das Constraint (Endkosten <= budget +
+    cost_tolerance) einhalten und das mittlere Return mindestens `min_return_ratio` mal dem der Referenz beträgt.
 
     Fehlende oder ungültige Läufe zählen nicht in die Mittel, markieren das Ergebnis als `incomplete` und
     verhindern ein Bestehen. Gibt es auf einer Seite gar keinen gültigen Lauf, ist ein Vergleich nicht möglich (ValueError).

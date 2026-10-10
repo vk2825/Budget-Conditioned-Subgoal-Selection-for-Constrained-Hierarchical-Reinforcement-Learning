@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from chrl.analysis.pilot import load_pilot_summaries
-from chrl.analysis.validation import compare_to_reference
+from chrl.analysis.validation import check_run_config, compare_to_reference, expected_config_hash
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -17,6 +17,8 @@ def main() -> None:
     p.add_argument("--own-dir", type=Path, required=True, help="Laufordner der eigenen Läufe")
     p.add_argument("--ref-dir", type=Path, required=True, help="Laufordner der OmniSafe-Referenzläufe")
     p.add_argument("--rule", type=Path, default=REPO / "configs" / "validation_rule.yaml")
+    p.add_argument("--agent-config", type=Path, default=REPO / "configs" / "agent_sac_lag.yaml",
+                   help="festgelegte Hyperparameter, die die eigenen Läufe haben müssen")
     p.add_argument("--out", type=Path, default=REPO / "results" / "validation_flat.json")
     p.add_argument("--steps", type=int, default=1_000_000, help="erwartete Trainingsschritte je Lauf")
     p.add_argument("--own-seeds", type=int, default=10, help="Zahl der erwarteten eigenen Läufe (Seeds 0 bis n-1)")
@@ -33,6 +35,7 @@ def main() -> None:
 
     own = load_pilot_summaries(args.own_dir, run_ids(args.own_system, args.own_seeds), args.steps, rule["budget"])
     ref = load_pilot_summaries(args.ref_dir, run_ids(args.ref_system, args.ref_seeds), args.steps, rule["budget"])
+    own = check_run_config(own, args.own_dir, expected_config_hash(args.agent_config))
     print("Eigene Läufe:", own["status"].value_counts().to_dict(), "| Referenz:", ref["status"].value_counts().to_dict())
     try:
         result = compare_to_reference(own, ref, rule)

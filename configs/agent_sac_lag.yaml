@@ -1,5 +1,5 @@
 # SAC-Lagrangian wie OmniSafe 0.5.0 SACLag, Abschnitt SafetyPointGoal1-v0.
-# Multiplikator: lambda_lr 2e-6 pro Umgebungsschritt (G1, Entscheidungsprotokoll Eintrag 30).
+# Multiplikator: lambda_lr 2e-6 pro Umgebungsschritt (OmniSafe-Standard für diese Umgebung wäre 5e-7), Warm-up in Schritten.
 hidden_sizes: [256, 256]
 activation: relu
 gamma: 0.99

@@ -7,7 +7,7 @@ import yaml
 
 from chrl.agents.config import load_agent_config
 from chrl.config import load_config, parse_overrides
-from chrl.launch.commands import command_for_system, sweep_fingerprint
+from chrl.launch.commands import code_version, command_for_system, sweep_fingerprint
 from chrl.launch.launcher import run_all
 from chrl.launch.matrix import expand_matrix, steps_for
 
@@ -49,8 +49,11 @@ def main() -> None:
     def command_for(spec, run_dir):
         return command_for_system(spec, run_dir, steps[spec.system], REPO, extra)
 
+    env_id = load_config(REPO / "configs" / "base.yaml")["env_id"]
+    version = code_version(REPO)
+
     def fingerprint(spec):
-        return sweep_fingerprint(spec, steps[spec.system], agent_cfg, hiro_cfg)
+        return sweep_fingerprint(spec, steps[spec.system], agent_cfg, hiro_cfg, env_id, version)
 
     if args.dry_run:
         for spec in runs:

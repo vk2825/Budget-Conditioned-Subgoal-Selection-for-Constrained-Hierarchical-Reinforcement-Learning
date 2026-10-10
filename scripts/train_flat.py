@@ -44,7 +44,8 @@ def main() -> None:
 
     args.run_dir.mkdir(parents=True, exist_ok=True)
     _clean_previous_attempt(args.run_dir)
-    write_run_info(args.run_dir, collect_run_info(REPO))
+    run_info = collect_run_info(REPO)
+    write_run_info(args.run_dir, run_info)
     agent_cfg = dataclasses.asdict(cfg)
     (args.run_dir / "agent_config.json").write_text(
         json.dumps({**agent_cfg, "config_hash": config_hash(agent_cfg)}, indent=2), encoding="utf-8"
@@ -58,7 +59,10 @@ def main() -> None:
     env = make_env(base["env_id"], args.episode_len, args.budget)
     summary = train_flat(cfg, env, args.steps, args.run_dir, args.seed, args.budget, wandb_cfg,
                          allow_unconstrained=args.allow_unconstrained)
-    summary = {**summary, "algo": "sac_flat", "seed": args.seed}
+    summary = {
+        **summary, "algo": "sac_flat", "seed": args.seed, "env_id": base["env_id"],
+        "config_hash": config_hash(agent_cfg), "git_commit": run_info["git_commit"], "git_dirty": run_info["git_dirty"],
+    }
     problems = validate_summary(summary, args.steps)
     if problems:
         # Zur Spurensuche aufheben, aber nicht als gültiges Ergebnis ablegen: Der Lauf gilt als fehlgeschlagen.
