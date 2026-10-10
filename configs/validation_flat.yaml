@@ -1,0 +1,5 @@
+# Validierung des eigenen flachen SAC-Lagrangian-Lerners: 10 Seeds, B = 25, T = 1000 (Regel: validation_rule.yaml).
+systems: [sac_flat]
+cells:
+  - {budget: 25, episode_len: 1000}
+seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
