@@ -26,6 +26,15 @@ def test_registered_hierarchy_defaults():
     assert (HIRO.k, HIRO.goal_scale, HIRO.relabel_candidates, HIRO.relabel_std) == (10, 2.0, 6, 0.5)
 
 
+@pytest.mark.parametrize("k", [10, 25, 50])
+def test_k_probe_configs_follow_the_measured_speed_and_fit_the_episodes(k):
+    probe = load_hiro_config(CONFIGS / f"hiro_k{k}.yaml")
+    assert probe.k == k
+    assert probe.goal_scale == pytest.approx(0.03 * k)  # gemessene Dauergeschwindigkeit des Point: 0,03 m je Schritt
+    assert probe.relabel_std == pytest.approx(0.25 * probe.goal_scale)
+    assert all(episode_len % k == 0 for episode_len in (500, 1000, 2000)) and CFG.steps_per_epoch % k == 0
+
+
 @pytest.mark.parametrize("override", [{"k": 0}, {"goal_scale": 0}, {"relabel_candidates": -1},
                                       {"relabel_std": 0}, {"k": 2.5}, {"unknown": 1}])
 def test_bad_hierarchy_config_is_rejected(override):

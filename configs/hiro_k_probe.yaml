@@ -1,0 +1,6 @@
+# k-Vergleich (Probe, Plan 2 Task 17): Baseline in einer Zelle, 3 Seeds, je Lauf eine eigene Hierarchie-Konfiguration
+# (hiro_k10/k25/k50.yaml über --hiro-config, je eigener --runs-dir).
+systems: [hiro_baseline]
+cells:
+  - {budget: 25, episode_len: 1000}
+seeds: [0, 1, 2]

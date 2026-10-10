@@ -1,0 +1,9 @@
+# Entscheidungsregel für den k-Vergleich (Baseline, k in {10, 25, 50}, 3 Seeds, 1 Mio Schritte).
+# Wird vor dem Start der Läufe festgelegt und committet. Ausgewertet nur aus summary.json und progress.csv der Läufe.
+budget: 25.0
+cost_tolerance: 2.5           # Endkosten (Mittel des letzten Fünftels) dürfen budget + tolerance nicht überschreiten
+min_seeds_feasible: 2         # so viele der 3 Seeds müssen das Constraint erfüllen, sonst ist dieses k nicht zulässig
+tie_margin_std: 1.0           # liegt der mittlere Return eines zulässigen k höchstens eine Seed-Streuung unter dem besten, gilt das als Gleichstand
+tie_break: larger_k           # bei Gleichstand das größere k (Subziele in Hazard-Größe sind für RQ3 aussagekräftiger)
+# Nur berichtet, entscheidet nicht: Lo/ReachRate, Hi/GoalDist, Hierarchie-Check (Low-Level gegen Referenzregler),
+# Durchsatz (Schritte pro Sekunde), Multiplikatorverlauf.

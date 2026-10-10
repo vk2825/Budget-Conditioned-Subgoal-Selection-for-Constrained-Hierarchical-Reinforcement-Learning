@@ -1,0 +1,5 @@
+# k-Vergleich (Probe): kurzes Subziel-Intervall. goal_scale = 0,03 m je Schritt (gemessene Dauergeschwindigkeit) mal k.
+k: 10
+goal_scale: 0.3
+relabel_candidates: 6
+relabel_std: 0.075     # 0,25 mal goal_scale, wie das Verhältnis in hiro.yaml (0,5 bei 2,0)
