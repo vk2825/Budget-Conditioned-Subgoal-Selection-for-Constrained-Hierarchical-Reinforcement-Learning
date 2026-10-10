@@ -102,3 +102,14 @@ def test_terminated_together_with_truncated_still_bootstraps_like_omnisafe():
 def test_k_must_be_positive():
     with pytest.raises(ValueError):
         _run(FakeEnv(), k=0)
+
+
+def test_nonfinite_action_or_cost_aborts_instead_of_being_recorded():
+    class NanLow:
+        def act(self, obs, deterministic=False):
+            return np.array([np.nan, 0.0])
+
+    with pytest.raises(FloatingPointError):
+        run_segment(FakeEnv(), NanLow(), **START, k=3, rng=np.random.default_rng(0))
+    with pytest.raises(FloatingPointError):
+        _run(FakeEnv(cost_per_step=float("nan")), k=3)

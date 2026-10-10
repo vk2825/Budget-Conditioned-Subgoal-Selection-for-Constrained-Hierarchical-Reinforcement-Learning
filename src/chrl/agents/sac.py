@@ -21,7 +21,7 @@ class SACAgent:
         self.cfg = cfg
         self.use_cost = use_cost
         self.update_count = 0
-        self._generator = torch.Generator().manual_seed(seed)
+        self._generator = torch.Generator().manual_seed(seed + 1_000_003)  # anderer Strom als die Initialisierung
         with torch.random.fork_rng(devices=[]):  # Initialisierung aus dem eigenen Seed, globaler Zustand bleibt unberührt
             torch.manual_seed(seed)
             self.actor = GaussianActor(obs_dim, act_dim, cfg.hidden_sizes, cfg.activation)

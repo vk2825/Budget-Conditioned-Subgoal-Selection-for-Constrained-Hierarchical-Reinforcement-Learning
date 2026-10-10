@@ -6,10 +6,8 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
-
 from chrl.agents.config import load_agent_config
-from chrl.config import config_hash, load_config
+from chrl.config import config_hash, load_config, parse_overrides
 from chrl.envs.factory import make_env
 from chrl.omni.runner import validate_summary
 from chrl.runinfo import collect_run_info, write_run_info
@@ -36,14 +34,12 @@ def main() -> None:
     p.add_argument("--agent-config", type=Path, default=REPO / "configs" / "agent_sac_lag.yaml")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="Hyperparameter überschreiben")
     p.add_argument("--no-wandb", action="store_true")
+    p.add_argument("--allow-unconstrained", action="store_true",
+                   help="Läufe erlauben, in denen der Multiplikator nie aktualisiert wird (nur für Smoke-Tests)")
     args = p.parse_args()
 
-    overrides = {}
-    for item in args.set:
-        key, _, value = item.partition("=")
-        overrides[key] = yaml.safe_load(value)
     base = load_config(args.config)
-    cfg = load_agent_config(args.agent_config, overrides)
+    cfg = load_agent_config(args.agent_config, parse_overrides(args.set))
     torch.set_num_threads(base["torch_threads"])
 
     args.run_dir.mkdir(parents=True, exist_ok=True)
@@ -60,7 +56,8 @@ def main() -> None:
     wandb_cfg.update(name=args.run_dir.name, config={**agent_cfg, "seed": args.seed, "budget": args.budget})
 
     env = make_env(base["env_id"], args.episode_len, args.budget)
-    summary = train_flat(cfg, env, args.steps, args.run_dir, args.seed, args.budget, wandb_cfg)
+    summary = train_flat(cfg, env, args.steps, args.run_dir, args.seed, args.budget, wandb_cfg,
+                         allow_unconstrained=args.allow_unconstrained)
     summary = {**summary, "algo": "sac_flat", "seed": args.seed}
     problems = validate_summary(summary, args.steps)
     if problems:

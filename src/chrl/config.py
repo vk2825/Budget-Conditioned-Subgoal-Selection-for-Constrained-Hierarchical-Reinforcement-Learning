@@ -28,3 +28,14 @@ def config_hash(cfg: dict) -> str:
     """12 Hex-Zeichen aus dem SHA-256 des kanonischen JSON (unabhängig von der Schlüsselreihenfolge)."""
     canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def parse_overrides(items: list[str]) -> dict:
+    """`KEY=VALUE`-Paare der Kommandozeile, Werte werden als YAML gelesen. Ein Eintrag ohne `=` ist ein Fehler."""
+    overrides = {}
+    for item in items:
+        key, separator, value = item.partition("=")
+        if not separator or not key:
+            raise ValueError(f"Override {item!r} hat nicht die Form KEY=VALUE")
+        overrides[key] = yaml.safe_load(value)
+    return overrides

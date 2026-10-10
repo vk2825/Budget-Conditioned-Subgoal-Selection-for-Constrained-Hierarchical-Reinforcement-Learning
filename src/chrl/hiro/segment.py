@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from chrl.envs.frames import update_goal
+from chrl.guards import require_finite
 from chrl.hiro.goals import intrinsic_reward, low_obs
 
 
@@ -76,7 +77,9 @@ def run_segment(
             action = rng.uniform(-1.0, 1.0, size=act_dim)
         else:
             action = low_agent.act(low_obs(obs, goal), deterministic=False)
+        require_finite(f"Segment-Schritt {i}", action=action)
         next_obs, reward, cost, terminated, truncated, info = env.step(action)
+        require_finite(f"Segment-Schritt {i}", observation=next_obs, reward=reward, cost=cost, pose=info["pose"])
         ends_episode = bool(terminated)
         # Wie OmniSafe: nur ein echtes Ende ohne gleichzeitiges Zeitlimit schneidet den Bootstrap ab.
         terminated = bool(terminated) and not bool(truncated)
