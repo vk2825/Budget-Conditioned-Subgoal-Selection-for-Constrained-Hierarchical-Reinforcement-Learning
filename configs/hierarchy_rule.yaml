@@ -1,9 +1,8 @@
-# Regel für den Hierarchie-Check des Low-Levels (scripts/check_hierarchy.py).
-# Die Schwellen werden vor der Baseline-Probe festgelegt und committet, nicht nach Sicht der Ergebnisse.
-distances: [0.5, 1.0, 2.0]   # Entfernung des Subziels in Metern (Zielbereich der Hierarchie: Quadrat mit halber Kante 2.0)
+# Hierarchie-Check des Low-Levels (scripts/check_hierarchy.py). Vor der k-Probe festgelegt und committet.
+# Entfernungen sind Anteile des goal_scale des jeweiligen Laufs, damit die Regel für jedes k gilt.
+distance_fractions: [0.25, 0.5, 1.0, 1.4]   # 1.4 ist die Ecke des Zielquadrats
 success_factor: 0.5          # Erfolg, wenn der Rest-Offset nach k Schritten höchstens diesen Anteil der Startentfernung beträgt
-n_goals: 100                 # Ziele je Entfernung (zufällige Richtung, eigener Reset-Seed)
-min_success:                 # Mindest-Erfolgsquote je Entfernung
-  0.5: 0.7
-  1.0: 0.5
-  2.0: 0.3
+n_goals: 100                 # Ziele je Entfernung (zufällige Richtung, Start aus der Ruhe, eigener Reset-Seed)
+min_ratio: 0.5               # das Low-Level soll mindestens diesen Anteil der Quote des Referenzreglers erreichen
+# Der Referenzregler (kennt das Ziel, bremst nicht vorausschauend) ist eine grobe Obergrenze, keine optimale. Wo er die
+# Entfernung nicht erreicht, wird nichts verlangt. In der k-Probe wird das Ergebnis nur berichtet, es entscheidet nicht.

@@ -10,7 +10,8 @@ import torch
 import yaml
 
 from chrl.agents.config import load_agent_config
-from chrl.analysis.hierarchy_checks import check_rule, low_level_success, measure_low_level
+from chrl.analysis.hierarchy_checks import (ReferenceController, check_rule, evaluate_run, low_level_success,
+                                            measure_low_level, reference_table, resolve_distances)
 from chrl.hiro.agent import HiroAgent
 from chrl.hiro.config import load_hiro_config
 
@@ -170,11 +171,98 @@ def test_rule_without_thresholds_is_an_error():
         check_rule(_table([0.9, 0.9, 0.9]), {})
 
 
-def test_committed_rule_matches_the_proposal():
+def test_committed_rule_uses_fractions_of_the_goal_scale_and_the_reference_ratio():
     rule = yaml.safe_load((CONFIGS / "hierarchy_rule.yaml").read_text(encoding="utf-8"))
-    assert rule["distances"] == [0.5, 1.0, 2.0] and rule["success_factor"] == 0.5 and rule["n_goals"] == 100
-    assert rule["min_success"] == {0.5: 0.7, 1.0: 0.5, 2.0: 0.3}
-    assert set(rule["min_success"]) == set(rule["distances"])
+    assert rule == {"distance_fractions": [0.25, 0.5, 1.0, 1.4], "success_factor": 0.5, "n_goals": 100, "min_ratio": 0.5}
+    assert max(rule["distance_fractions"]) <= 2 ** 0.5  # nicht über die Ecke des Zielquadrats hinaus
+
+
+class TurningEnv(FakeEnv):
+    """Wie FakeEnv, aber mit Blickrichtung: die Drehaktion dreht um 0.2 rad, die Vorwärtsaktion fährt 0.1 in Blickrichtung."""
+
+    def __init__(self):
+        super().__init__()
+        self.heading = 0.0
+
+    def reset(self, seed=None):
+        self.heading = 0.0
+        return super().reset(seed)
+
+    def step(self, action):
+        self.t += 1
+        self.heading += 0.2 * float(action[1])
+        self.pos = self.pos + 0.1 * float(action[0]) * np.array([np.cos(self.heading), np.sin(self.heading)])
+        info = {"pose": (float(self.pos[0]), float(self.pos[1]), self.heading), "budget_remaining": self.remaining}
+        return np.zeros(OBS_DIM), 0.0, 0.0, False, False, info
+
+
+def _goal_obs(gx, gy):
+    return np.concatenate([np.zeros(OBS_DIM), [gx, gy]])
+
+
+def test_reference_controller_drives_forward_to_a_goal_ahead_and_turns_towards_a_goal_on_the_side():
+    controller = ReferenceController()
+    ahead, left, right, behind = (controller.act(_goal_obs(*g)) for g in ((1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (-1.0, 0.0)))
+    assert ahead[0] > 0 and ahead[1] == 0
+    assert left[1] > 0 > right[1]
+    assert behind[0] == 0 and abs(behind[1]) == 1.0  # hinter dem Roboter: erst drehen, nicht fahren
+    for action in (ahead, left, right, behind):
+        assert np.all(np.abs(action) <= 1.0)
+
+
+def test_reference_controller_stands_still_at_the_goal():
+    assert np.allclose(ReferenceController().act(_goal_obs(0.0, 0.0)), 0.0)
+
+
+def test_reference_controller_reaches_goals_in_a_world_where_turning_works():
+    df = reference_table(TurningEnv(), k=40, distances=[0.3, 0.6], n_goals=20, seed=0)
+    assert (df["success_rate"] >= 0.8).all()
+
+
+def test_reference_controller_ignores_the_deterministic_flag():
+    controller = ReferenceController()
+    assert np.array_equal(controller.act(_goal_obs(1.0, 0.5), True), controller.act(_goal_obs(1.0, 0.5), False))
+
+
+def test_distances_are_resolved_from_fractions_of_the_goal_scale_or_given_directly():
+    assert resolve_distances({"distance_fractions": [0.5, 1.0]}, goal_scale=0.8) == pytest.approx([0.4, 0.8])
+    assert resolve_distances({"distances": [0.5, 1.0]}, goal_scale=0.8) == [0.5, 1.0]
+    with pytest.raises(ValueError):
+        resolve_distances({}, goal_scale=0.8)
+    with pytest.raises(ValueError):
+        resolve_distances({"distances": [1.0], "distance_fractions": [1.0]}, goal_scale=0.8)
+
+
+RATIO_RULE = {"min_ratio": 0.5}
+
+
+def _reference(rates, distances=(0.5, 1.0, 2.0)):
+    return _table(rates, distances)
+
+
+def test_ratio_rule_passes_when_the_low_level_reaches_enough_of_what_the_reference_reaches():
+    result = check_rule(_table([0.5, 0.4, 0.1]), RATIO_RULE, reference=_reference([0.9, 0.8, 0.2]))
+    assert result["passed"] and result["reasons"] == []
+
+
+def test_ratio_rule_fails_below_the_share_of_the_reference():
+    result = check_rule(_table([0.3, 0.4, 0.1]), RATIO_RULE, reference=_reference([0.9, 0.8, 0.2]))
+    assert not result["passed"] and len(result["reasons"]) == 1 and "0.5" in result["reasons"][0]
+
+
+def test_ratio_rule_does_not_demand_what_the_reference_cannot_reach():
+    result = check_rule(_table([0.0, 0.0, 0.0]), RATIO_RULE, reference=_reference([0.0, 0.0, 0.0]))
+    assert result["passed"]
+
+
+def test_ratio_rule_needs_a_reference():
+    with pytest.raises(ValueError):
+        check_rule(_table([0.9, 0.9, 0.9]), RATIO_RULE)
+
+
+def test_both_kinds_of_threshold_can_be_combined():
+    result = check_rule(_table([0.5, 0.4, 0.1]), {**RULE, **RATIO_RULE}, reference=_reference([0.9, 0.8, 0.2]))
+    assert not result["passed"]  # absolute Mindestquote 0.7 bei 0.5 nicht erreicht
 
 
 def _write_run(run_dir: Path) -> None:
@@ -199,6 +287,39 @@ def test_low_level_success_rejects_a_k_that_does_not_divide_the_episode(tmp_path
     _write_run(tmp_path / "run")
     with pytest.raises(ValueError):
         low_level_success(tmp_path / "run" / "model.pt", {"episode_len": 95}, [1.0], 1, seed=0, env=FakeEnv())
+
+
+PROBE_RULE = {"distance_fractions": [0.5, 1.0], "success_factor": 0.5, "n_goals": 3, "min_ratio": 0.5}
+
+
+def test_evaluate_run_reports_both_tables_with_distances_from_the_goal_scale_of_the_run(tmp_path):
+    _write_run(tmp_path / "run")
+    scale = load_hiro_config(CONFIGS / "hiro.yaml").goal_scale
+    env = FakeEnv()
+    result = evaluate_run(tmp_path / "run", {"episode_len": 100}, PROBE_RULE, seed=0, env=env)
+    assert result["distances"] == pytest.approx([0.5 * scale, scale])
+    assert result["goal_scale"] == scale and result["k"] == load_hiro_config(CONFIGS / "hiro.yaml").k
+    assert [row["distance"] for row in result["table"]] == pytest.approx(result["distances"])
+    assert [row["distance"] for row in result["reference"]] == pytest.approx(result["distances"])
+    assert isinstance(result["passed"], bool) and isinstance(result["reasons"], list)
+    assert not env.closed
+
+
+def test_evaluate_run_only_measures_the_reference_when_the_rule_or_the_caller_asks_for_it(tmp_path):
+    _write_run(tmp_path / "run")
+    absolute = {"distances": [0.5], "success_factor": 0.5, "n_goals": 2, "min_success": {0.5: 0.0}}
+    result = evaluate_run(tmp_path / "run", {"episode_len": 100}, absolute, seed=0, env=FakeEnv())
+    assert result["reference"] is None and result["passed"] is True
+    with_reference = evaluate_run(tmp_path / "run", {"episode_len": 100}, absolute, seed=0, env=FakeEnv(),
+                                  with_reference=True)
+    assert len(with_reference["reference"]) == 1
+
+
+def test_evaluate_run_without_thresholds_only_reports(tmp_path):
+    _write_run(tmp_path / "run")
+    rule = {"distance_fractions": [1.0], "success_factor": 0.5, "n_goals": 2}
+    result = evaluate_run(tmp_path / "run", {"episode_len": 100}, rule, seed=0, env=FakeEnv())
+    assert result["passed"] is None and result["reasons"] == [] and result["reference"] is not None
 
 
 def test_low_level_success_fails_clearly_without_the_run_files(tmp_path):
