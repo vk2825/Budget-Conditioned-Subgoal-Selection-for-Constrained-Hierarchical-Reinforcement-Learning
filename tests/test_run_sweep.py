@@ -125,3 +125,10 @@ def test_code_version_follows_src_and_scripts_only(tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()
     assert code_version(plain) == "unbekannt"
+
+
+@pytest.mark.parametrize("name", ["sweep.yaml", "validation_flat.yaml"])
+def test_matrices_of_the_own_pipeline_only_name_systems_the_launcher_knows(name):
+    matrix = yaml.safe_load((CONFIGS / name).read_text(encoding="utf-8"))
+    for run in expand_matrix(matrix):
+        command_for_system(run, Path("runs/x"), 1, REPO)  # unbekanntes System -> ValueError

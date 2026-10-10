@@ -40,7 +40,7 @@ _RANGES = {
 }
 
 
-def _coerce(name: str, value, kind):
+def coerce(name: str, value, kind):
     """Zahl aus YAML oder Kommandozeile: PyYAML liest `2e-6` ohne Punkt als Text, das wäre sonst ein später Absturz."""
     if kind is str:
         return str(value)
@@ -66,9 +66,9 @@ def load_agent_config(path: Path, overrides: dict | None = None) -> AgentConfig:
     values = {}
     for name, kind in kinds.items():
         if name == "hidden_sizes":
-            values[name] = tuple(_coerce(name, size, int) for size in raw[name])
+            values[name] = tuple(coerce(name, size, int) for size in raw[name])
         else:
-            values[name] = _coerce(name, raw[name], kind)
+            values[name] = coerce(name, raw[name], kind)
     for name, (low, low_inclusive, high) in _RANGES.items():
         value = values[name]
         if value < low or (value == low and not low_inclusive) or (high is not None and value > high):

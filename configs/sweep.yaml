@@ -1,4 +1,4 @@
-systems: [baseline, chrl]
+systems: [hiro_baseline, chrl]
 cells:
   - {budget: 10, episode_len: 1000}
   - {budget: 25, episode_len: 1000}

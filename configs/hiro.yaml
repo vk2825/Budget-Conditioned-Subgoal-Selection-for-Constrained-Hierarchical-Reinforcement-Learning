@@ -1,0 +1,6 @@
+# Hierarchie des HIRO-artigen Agenten. Startwerte, ohne Messung gewählt: Die Baseline-Probe prüft, ob das
+# Low-Level die Subziele in k Schritten erreicht. Beide Ebenen nutzen die Hyperparameter aus agent_sac_lag.yaml.
+k: 10                  # Subziel-Intervall, muss die Episodenlänge teilen
+goal_radius: 2.0       # größte Länge des Subziel-Offsets (dx, dy) im Agenten-Koordinatensystem
+relabel_candidates: 6  # zufällige Kandidaten der Off-Policy-Correction, zusätzlich zu ursprünglichem und erreichtem Ziel
+relabel_std: 0.5       # Streuung der zufälligen Kandidaten um das erreichte Ziel
