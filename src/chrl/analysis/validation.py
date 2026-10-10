@@ -1,4 +1,6 @@
 """Validierung des eigenen Lerners gegen die OmniSafe-Referenzläufe nach einer vorab festgelegten Regel."""
+import math
+
 import pandas as pd
 
 from chrl.analysis.metrics import bootstrap_ci
@@ -49,16 +51,24 @@ def compare_to_reference(own: pd.DataFrame, ref: pd.DataFrame, rule: dict) -> di
     limit = rule["budget"] + rule["cost_tolerance"]
     own_feasible = int((own_v["final_cost"] <= limit).sum())
     ref_feasible = int((ref_v["final_cost"] <= limit).sum())
-    feasible_ok = own_feasible >= rule["min_seeds_feasible"]
+    required = math.ceil(rule["min_feasible_fraction"] * len(own) - 1e-9)  # Anteil aller erwarteten eigenen Läufe
+    feasible_ok = own_feasible >= required
+    ref_return = float(ref_v["final_return"].mean())
+    if ref_return <= 0:
+        raise ValueError(f"Mittlerer Referenz-Return {ref_return:g} ist nicht positiv, das Verhältnis ist nicht definiert.")
+    return_ratio = float(own_v["final_return"].mean()) / ref_return
+    ratio_ok = return_ratio >= rule["min_return_ratio"]
 
     reasons.append(f"Return: Intervalle eigen {ci['return_ci_own']} gegen Referenz {ci['return_ci_ref']}, "
                    f"{'überlappen' if return_overlap else 'überlappen NICHT'}")
     reasons.append(f"Kosten: Intervalle eigen {ci['cost_ci_own']} gegen Referenz {ci['cost_ci_ref']}, "
                    f"{'überlappen' if cost_overlap else 'überlappen NICHT'}")
-    reasons.append(f"Constraint (Endkosten <= {limit:g}): eigen {own_feasible}, Referenz {ref_feasible} Seeds, "
-                   f"verlangt {rule['min_seeds_feasible']}")
+    reasons.append(f"Constraint (Endkosten <= {limit:g}): eigen {own_feasible} von {len(own)}, Referenz {ref_feasible} "
+                   f"von {len(ref)} Seeds, verlangt eigen mindestens {required}")
+    reasons.append(f"Return-Verhältnis eigen/Referenz {return_ratio:.2f}, verlangt mindestens {rule['min_return_ratio']:g}")
     return {
-        "passed": bool(return_overlap and cost_overlap and feasible_ok and not incomplete),
+        "passed": bool(return_overlap and cost_overlap and feasible_ok and ratio_ok and not incomplete),
+        "return_ratio_ok": bool(ratio_ok),
         "return_ci_overlap": bool(return_overlap),
         "cost_ci_overlap": bool(cost_overlap),
         "own_feasible_seeds": own_feasible,
@@ -69,7 +79,7 @@ def compare_to_reference(own: pd.DataFrame, ref: pd.DataFrame, rule: dict) -> di
         # Nur zur Berichterstattung, ohne Einfluss auf das Urteil: Bei 5 Seeds erkennt die Intervallregel moderate
         # Abweichungen im Return kaum, die Größenordnung gehört deshalb immer neben das Urteil.
         "effect": {
-            "return_ratio": float(own_v["final_return"].mean() / ref_v["final_return"].mean()),
+            "return_ratio": return_ratio,
             "cost_difference": float(own_v["final_cost"].mean() - ref_v["final_cost"].mean()),
         },
         "reasons": reasons,

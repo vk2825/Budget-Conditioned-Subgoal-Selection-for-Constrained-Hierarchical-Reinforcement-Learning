@@ -27,7 +27,7 @@ def _run(tmp_path, own_returns, own_skip=()):
     out = tmp_path / "result.json"
     process = subprocess.run(
         [sys.executable, str(SCRIPT), "--own-dir", str(tmp_path / "own"), "--ref-dir", str(tmp_path / "ref"),
-         "--steps", "1000", "--out", str(out)],
+         "--steps", "1000", "--own-seeds", "5", "--ref-seeds", "5", "--out", str(out)],
         capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"},
     )
     return process, (json.loads(out.read_text(encoding="utf-8")) if out.exists() else None)
