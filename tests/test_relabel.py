@@ -71,12 +71,12 @@ def test_candidates_work_batched():
     assert candidates.shape == (5, 8, 2)
 
 
-def test_result_and_all_candidates_stay_within_the_radius():
+def test_result_and_all_candidates_stay_within_the_square():
     rng = np.random.default_rng(0)
     candidates = candidate_goals(np.array([5.0, 5.0]), np.array([-4.0, 0.0]), RADIUS, 6, 0.5, rng)
-    assert np.linalg.norm(candidates, axis=-1).max() <= RADIUS + 1e-9
+    assert np.abs(candidates).max() <= RADIUS + 1e-9
     far = _segment(step=1.0, acts=_acts_for(10.0, step=1.0))  # erreichtes Ziel liegt bei 10, weit außerhalb
-    assert np.linalg.norm(_relabel([far])[0]) <= RADIUS + 1e-9
+    assert np.abs(_relabel([far])[0]).max() <= RADIUS + 1e-9
 
 
 def test_finite_with_actions_at_the_boundary_and_a_real_actor():

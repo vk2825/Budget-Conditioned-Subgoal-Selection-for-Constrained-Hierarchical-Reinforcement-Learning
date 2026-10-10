@@ -132,3 +132,31 @@ def test_matrices_of_the_own_pipeline_only_name_systems_the_launcher_knows(name)
     matrix = yaml.safe_load((CONFIGS / name).read_text(encoding="utf-8"))
     for run in expand_matrix(matrix):
         command_for_system(run, Path("runs/x"), 1, REPO)  # unbekanntes System -> ValueError
+
+
+def _dry_run(tmp_path, matrix_text, hiro_text=None):
+    matrix = tmp_path / "matrix.yaml"
+    matrix.write_text(matrix_text, encoding="utf-8")
+    command = [sys.executable, str(REPO / "scripts" / "run_sweep.py"), "--config", str(matrix),
+               "--runs-dir", str(tmp_path / "runs"), "--dry-run"]
+    if hiro_text is not None:
+        hiro = tmp_path / "hiro.yaml"
+        hiro.write_text(hiro_text, encoding="utf-8")
+        command += ["--hiro-config", str(hiro)]
+    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                          env={**os.environ, "PYTHONUTF8": "1"})
+
+
+def test_hiro_config_is_passed_only_to_the_hierarchical_runs(tmp_path):
+    process = _dry_run(tmp_path, "systems: [sac_flat, chrl]\ncells:\n  - {budget: 25, episode_len: 1000}\nseeds: [0]\n",
+                       (CONFIGS / "hiro.yaml").read_text(encoding="utf-8"))
+    assert process.returncode == 0, process.stdout + process.stderr
+    flat = [line for line in process.stdout.splitlines() if "train_flat.py" in line]
+    hier = [line for line in process.stdout.splitlines() if "train_hiro.py" in line]
+    assert flat and hier and "--hiro-config" not in flat[0] and "--hiro-config" in hier[0]
+
+
+def test_a_k_that_does_not_divide_an_episode_length_is_caught_before_any_run_starts(tmp_path):
+    process = _dry_run(tmp_path, (CONFIGS / "sweep.yaml").read_text(encoding="utf-8"),
+                       "k: 7\ngoal_scale: 2.0\nrelabel_candidates: 6\nrelabel_std: 0.5\n")
+    assert process.returncode != 0 and "k=7" in process.stdout + process.stderr

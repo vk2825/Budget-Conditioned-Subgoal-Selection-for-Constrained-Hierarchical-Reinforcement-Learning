@@ -59,10 +59,14 @@ def main() -> None:
         "system": system, "seed": args.seed, "budget": args.budget, "episode_len": args.episode_len})
 
     env = make_env(base["env_id"], args.episode_len, args.budget)
-    summary = train_hiro(cfg, hiro_cfg, env, args.steps, args.run_dir, args.seed, args.budget, args.use_budget,
-                         args.episode_len, wandb_cfg, args.allow_unconstrained)
+    try:
+        summary = train_hiro(cfg, hiro_cfg, env, args.steps, args.run_dir, args.seed, args.budget, args.use_budget,
+                             args.episode_len, wandb_cfg, args.allow_unconstrained)
+    finally:
+        env.close()
     summary = {
-        **summary, "algo": system, "seed": args.seed, "env_id": base["env_id"],
+        **summary, "algo": system, "seed": args.seed, "env_id": base["env_id"], "episode_len": args.episode_len,
+        "use_budget": args.use_budget, "k": hiro_cfg.k, "goal_scale": hiro_cfg.goal_scale,
         "config_hash": config_hash(agent_cfg), "hiro_config_hash": config_hash(hiro_dict),
         "git_commit": run_info["git_commit"], "git_dirty": run_info["git_dirty"],
     }

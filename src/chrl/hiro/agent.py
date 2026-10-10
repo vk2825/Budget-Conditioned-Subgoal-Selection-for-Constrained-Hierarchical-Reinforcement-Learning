@@ -48,7 +48,7 @@ class HiroAgent:
     def propose_goal(self, high_obs: np.ndarray, deterministic: bool = False) -> tuple[np.ndarray, np.ndarray]:
         """High-Level-Aktion in (-1, 1)^2 (so landet sie im Puffer) und das daraus skalierte Subziel."""
         action = self.high.act(high_obs, deterministic)
-        return action, scale_goal(action, self.hiro_cfg.goal_radius)
+        return action, scale_goal(action, self.hiro_cfg.goal_scale)
 
     def state_dict(self) -> dict:
         return {"low": self.low.state_dict(), "high": self.high.state_dict()}

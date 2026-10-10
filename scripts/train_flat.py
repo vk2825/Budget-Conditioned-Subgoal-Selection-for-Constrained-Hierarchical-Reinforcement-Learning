@@ -49,10 +49,13 @@ def main() -> None:
     wandb_cfg.update(name=args.run_dir.name, config={**agent_cfg, "seed": args.seed, "budget": args.budget})
 
     env = make_env(base["env_id"], args.episode_len, args.budget)
-    summary = train_flat(cfg, env, args.steps, args.run_dir, args.seed, args.budget, wandb_cfg,
-                         allow_unconstrained=args.allow_unconstrained)
+    try:
+        summary = train_flat(cfg, env, args.steps, args.run_dir, args.seed, args.budget, wandb_cfg,
+                             allow_unconstrained=args.allow_unconstrained)
+    finally:
+        env.close()
     summary = {
-        **summary, "algo": "sac_flat", "seed": args.seed, "env_id": base["env_id"],
+        **summary, "algo": "sac_flat", "seed": args.seed, "env_id": base["env_id"], "episode_len": args.episode_len,
         "config_hash": config_hash(agent_cfg), "git_commit": run_info["git_commit"], "git_dirty": run_info["git_dirty"],
     }
     write_summary(args.run_dir, summary, args.steps)

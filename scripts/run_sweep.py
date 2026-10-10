@@ -1,5 +1,6 @@
 """Läufe der eigenen Systeme (flach, Baseline, CHRL) über den Launcher parallel ausführen."""
 import argparse
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -7,6 +8,8 @@ import yaml
 
 from chrl.agents.config import load_agent_config
 from chrl.config import load_config, parse_overrides
+from chrl.hiro.config import load_hiro_config
+from chrl.hiro.segment import validate_horizon
 from chrl.launch.commands import code_version, command_for_system, sweep_fingerprint
 from chrl.launch.launcher import run_all
 from chrl.launch.matrix import expand_matrix, steps_for
@@ -24,6 +27,7 @@ def main() -> None:
     p.add_argument("--agent-config", type=Path, default=REPO / "configs" / "agent_sac_lag.yaml")
     p.add_argument("--hiro-config", type=Path, default=REPO / "configs" / "hiro.yaml")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="Hyperparameter für alle Läufe überschreiben")
+    p.add_argument("--hiro-set", action="append", default=[], metavar="KEY=VALUE", help="Hierarchie-Einstellung für die hierarchischen Läufe überschreiben")
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="Befehle und Fingerabdrücke zeigen, nichts starten")
     args = p.parse_args()
@@ -36,20 +40,29 @@ def main() -> None:
     if _HIERARCHICAL & set(matrix["systems"]):
         if not args.hiro_config.exists():
             sys.exit(f"Hierarchische Systeme in der Matrix, aber {args.hiro_config} fehlt.")
-        hiro_cfg = load_config(args.hiro_config)
+        typed = load_hiro_config(args.hiro_config, parse_overrides(args.hiro_set))  # prüft die Werte vor dem Start
+        hiro_cfg = dataclasses.asdict(typed)
+        for spec in runs:
+            if spec.system in _HIERARCHICAL:
+                validate_horizon(spec.episode_len, typed.k)  # k muss jede Episodenlänge der Matrix teilen
 
     extra: list[str] = []
     for item in args.set:
         extra += ["--set", item]
     if args.agent_config != REPO / "configs" / "agent_sac_lag.yaml":
         extra += ["--agent-config", str(args.agent_config)]
-    if hiro_cfg is not None and args.hiro_config != REPO / "configs" / "hiro.yaml":
-        extra += ["--hiro-config", str(args.hiro_config)]  # nur die hierarchischen Skripte kennen die Option
+    hiro_extra: list[str] = []  # nur die hierarchischen Skripte kennen diese Optionen
+    if hiro_cfg is not None:
+        if args.hiro_config != REPO / "configs" / "hiro.yaml":
+            hiro_extra += ["--hiro-config", str(args.hiro_config)]
+        for item in args.hiro_set:
+            hiro_extra += ["--hiro-set", item]
     if args.no_wandb:
         extra.append("--no-wandb")
 
     def command_for(spec, run_dir):
-        return command_for_system(spec, run_dir, steps[spec.system], REPO, extra)
+        return command_for_system(spec, run_dir, steps[spec.system], REPO,
+                                  extra + (hiro_extra if spec.system in _HIERARCHICAL else []))
 
     env_id = load_config(REPO / "configs" / "base.yaml")["env_id"]
     version = code_version(REPO)

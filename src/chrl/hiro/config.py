@@ -1,4 +1,4 @@
-"""Einstellungen der Hierarchie (Subziel-Intervall, Radius, Relabeling)."""
+"""Einstellungen der Hierarchie (Subziel-Intervall, Zielbereich, Relabeling)."""
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -6,14 +6,14 @@ from chrl.agents.config import coerce
 from chrl.config import load_config
 
 _RANGES = {
-    "k": (1, True), "goal_radius": (0.0, False), "relabel_candidates": (0, True), "relabel_std": (0.0, False),
+    "k": (1, True), "goal_scale": (0.0, False), "relabel_candidates": (0, True), "relabel_std": (0.0, False),
 }
 
 
 @dataclass(frozen=True)
 class HiroConfig:
     k: int  # Subziel-Intervall in Umgebungsschritten
-    goal_radius: float  # größte Länge des Subziel-Offsets
+    goal_scale: float  # halbe Kantenlänge des quadratischen Zielbereichs [-scale, scale]^2 für den Offset (dx, dy)
     relabel_candidates: int  # zufällige Kandidaten der Off-Policy-Correction (zusätzlich zu ursprünglichem und erreichtem Ziel)
     relabel_std: float  # Streuung der zufälligen Kandidaten um das erreichte Ziel
 

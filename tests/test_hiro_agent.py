@@ -23,10 +23,10 @@ def _params(module):
 
 
 def test_registered_hierarchy_defaults():
-    assert (HIRO.k, HIRO.goal_radius, HIRO.relabel_candidates, HIRO.relabel_std) == (10, 2.0, 6, 0.5)
+    assert (HIRO.k, HIRO.goal_scale, HIRO.relabel_candidates, HIRO.relabel_std) == (10, 2.0, 6, 0.5)
 
 
-@pytest.mark.parametrize("override", [{"k": 0}, {"goal_radius": 0}, {"relabel_candidates": -1},
+@pytest.mark.parametrize("override", [{"k": 0}, {"goal_scale": 0}, {"relabel_candidates": -1},
                                       {"relabel_std": 0}, {"k": 2.5}, {"unknown": 1}])
 def test_bad_hierarchy_config_is_rejected(override):
     with pytest.raises(ValueError):
@@ -92,13 +92,13 @@ def test_levels_and_seeds_start_differently():
     assert not torch.equal(agent.low.actor.net[2].weight, other.low.actor.net[2].weight)
 
 
-def test_propose_goal_respects_the_radius_and_action_range():
+def test_propose_goal_is_the_action_scaled_per_axis():
     agent = _agent()
     obs = agent.high_obs(np.random.default_rng(0).normal(size=OBS_DIM), 25.0, 25.0)
     for _ in range(20):
         action, goal = agent.propose_goal(obs)
         assert action.shape == goal.shape == (2,) and np.abs(action).max() <= 1.0
-        assert np.linalg.norm(goal) <= HIRO.goal_radius + 1e-9
+        assert np.allclose(goal, HIRO.goal_scale * action) and np.abs(goal).max() <= HIRO.goal_scale
 
 
 def test_state_dict_roundtrip_restores_both_levels():

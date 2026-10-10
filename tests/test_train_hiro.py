@@ -30,7 +30,8 @@ class FakeHiroEnv:
     observation_space, action_space = _Space(OBS_DIM), _Space(2)
 
     def __init__(self, budget=25.0, episode_len=10, cost=0.0, reward=1.0, terminate_at=None, nan_at_total_step=None,
-                 action_reward=False):
+                 action_reward=False, track_budget=True):
+        self.track_budget, self.reset_seeds = track_budget, []
         self.budget, self.episode_len, self.cost, self.reward = budget, episode_len, cost, reward
         self.terminate_at, self.nan_at, self.action_reward = terminate_at, nan_at_total_step, action_reward
         self.t = self.total = 0
@@ -46,6 +47,7 @@ class FakeHiroEnv:
         return {"pose": (float(self.pos[0]), float(self.pos[1]), 0.0), "budget_remaining": self.remaining}
 
     def reset(self, seed=None, options=None):
+        self.reset_seeds.append(seed)
         self.t, self.pos, self.remaining = 0, np.zeros(2), self.budget
         return self._obs(), self._info()
 
@@ -53,7 +55,7 @@ class FakeHiroEnv:
         self.t += 1
         self.total += 1
         self.pos = self.pos + 0.1 * np.clip(np.asarray(action), -1, 1)
-        self.remaining -= self.cost
+        self.remaining -= self.cost if self.track_budget else 0.0
         reward = -float(np.abs(action).sum()) if self.action_reward else self.reward
         return (self._obs(self.total == self.nan_at), reward, self.cost, self.t == self.terminate_at,
                 self.t >= self.episode_len, self._info())
@@ -78,6 +80,7 @@ def _buffers(use_budget, seed=0, cfg=None):
 
 def _run(tmp_path, env, steps=100, use_budget=True, seed=0, budget=1.0, allow_unconstrained=False, hiro=HIRO,
          episode_len=10, **cfg_overrides):
+    env.budget = env.remaining = budget  # Umgebung und Training nutzen dasselbe Budget, wie im echten Wrapper
     low, high = _buffers(use_budget, seed, _cfg(**cfg_overrides))
     summary = train_hiro(_cfg(**cfg_overrides), hiro, env, steps, tmp_path, seed=seed, budget=budget,
                          use_budget=use_budget, episode_len=episode_len, low_buffer=low, high_buffer=high,
@@ -122,10 +125,10 @@ def test_relabel_gets_the_current_low_actor_and_its_goals_reach_the_high_level_u
 
     monkeypatch.setattr(agent.high, "update", spy_update)
     low, high = _buffers(True)
-    train_hiro(_cfg(), HIRO, FakeHiroEnv(cost=1.0), 100, tmp_path, seed=0, budget=1.0, use_budget=True, episode_len=10,
+    train_hiro(_cfg(), HIRO, FakeHiroEnv(cost=1.0, budget=1.0), 100, tmp_path, seed=0, budget=1.0, use_budget=True, episode_len=10,
                agent=agent, low_buffer=low, high_buffer=high)
     assert calls and all(actor is agent.low.actor for actor, _ in calls)
-    assert torch.allclose(batches[0], torch.as_tensor(calls[0][1] / HIRO.goal_radius, dtype=torch.float32))
+    assert torch.allclose(batches[0], torch.as_tensor(calls[0][1] / HIRO.goal_scale, dtype=torch.float32))
 
 
 def test_multiplier_uses_the_scaled_learning_rate_and_waits_for_warmup(tmp_path):
@@ -139,11 +142,12 @@ def test_progress_has_hierarchy_and_omnisafe_columns(tmp_path):
     summary, rows, _, _ = _run(tmp_path, FakeHiroEnv(cost=0.2, reward=1.0), steps=100)
     assert {"TotalEnvSteps", "Time/Total", "Train/Epoch", "Metrics/EpRet", "Metrics/EpCost", "Metrics/EpLen",
             "Metrics/LagrangeMultiplier", "Metrics/LagrangeUpdates", "Hi/GoalDist", "Lo/IntrinsicRet",
-            "Lo/ReachRate", "Hi/CostCriticLoss"} <= set(rows.columns)
+            "Lo/ReachRate", "Hi/CostCriticLoss", "Hi/RelabelChanged"} <= set(rows.columns)
     assert rows["TotalEnvSteps"].tolist() == [20, 40, 60, 80, 100]
     assert rows["Metrics/EpRet"].iloc[-1] == pytest.approx(10.0) and rows["Metrics/EpLen"].iloc[-1] == pytest.approx(10.0)
-    assert rows["Hi/GoalDist"].between(0, HIRO.goal_radius + 1e-9).all()
-    assert rows["Lo/ReachRate"].between(0, 1).all()
+    assert rows["Hi/GoalDist"].between(0, HIRO.goal_scale * 2 ** 0.5 + 1e-9).all()
+    assert rows["Lo/ReachRate"].between(0, 1).all() and rows["Hi/RelabelChanged"].dropna().between(0, 1).all()
+    assert rows["Hi/RelabelChanged"].notna().any()  # nach der Zufallsphase wird neu zugeordnet und gezaehlt
     assert validate_summary(summary, expected_steps=100) == []
 
 
@@ -180,3 +184,26 @@ def test_same_seed_reproduces_the_run_and_another_seed_differs(tmp_path):
         env = FakeHiroEnv(cost=1.0, action_reward=True)
         runs[name] = _run(tmp_path / name, env, seed=seed)[1][columns]
     assert runs["a"].equals(runs["b"]) and not runs["a"].equals(runs["c"])
+
+
+def test_goals_use_the_whole_square_and_the_stored_action_is_the_raw_action(tmp_path):
+    # Zufallsphase: gleichverteilte Aktionen im Quadrat, auch in den Ecken (Norm > 1), nichts wird abgeschnitten.
+    _, _, _, high = _run(tmp_path, FakeHiroEnv(), steps=100, start_learning_steps=100, allow_unconstrained=True)
+    batch = high.sample(500)
+    assert (torch.linalg.norm(batch["act"], dim=1) > 1.0).any()
+    assert torch.allclose(batch["act"] * HIRO.goal_scale, batch["goal0"], atol=1e-6)
+
+
+def test_episode_resets_are_seeded_per_episode_and_identically_for_both_systems(tmp_path):
+    seeds = {}
+    for use_budget in (False, True):
+        env = FakeHiroEnv(cost=1.0)
+        _run(tmp_path / str(use_budget), env, use_budget=use_budget)
+        seeds[use_budget] = env.reset_seeds
+    assert seeds[False] == seeds[True]
+    assert None not in seeds[True] and len(set(seeds[True])) == len(seeds[True]) > 5
+
+
+def test_inconsistent_budget_tracking_aborts(tmp_path):
+    with pytest.raises(RuntimeError, match="Restbudget"):
+        _run(tmp_path, FakeHiroEnv(cost=1.0, track_budget=False), steps=100)

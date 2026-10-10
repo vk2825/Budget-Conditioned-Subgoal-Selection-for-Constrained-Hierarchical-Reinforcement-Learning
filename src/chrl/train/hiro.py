@@ -76,7 +76,7 @@ def train_hiro(
         agent = HiroAgent(cfg, hiro_cfg, obs_dim, use_budget, seed)
     elif agent.use_budget != use_budget:
         raise ValueError("Der übergebene Agent passt nicht zu use_budget")
-    radius = hiro_cfg.goal_radius
+    scale = hiro_cfg.goal_scale
     high_dim = obs_dim + int(use_budget)
     if low_buffer is None:
         low_buffer = ReplayBuffer(cfg.buffer_size, {
@@ -94,6 +94,7 @@ def train_hiro(
 
     counters = {"step": 0, "intrinsic": 0.0}
     losses: dict[str, list[float]] = defaultdict(list)
+    segment_stats: dict[str, list[float]] = defaultdict(list)
 
     def on_low_transition(transition: dict) -> None:
         index = counters["step"]
@@ -108,19 +109,21 @@ def train_hiro(
         batch = high_buffer.sample(cfg.batch_size)
         goals = relabel_arrays(
             agent.low.actor, batch["seg_obs"].numpy(), batch["seg_acts"].numpy(), batch["seg_poses"].numpy(),
-            batch["goal0"].numpy(), np.rint(batch["valid_len"].numpy()).astype(int), radius, relabel_rng,
+            batch["goal0"].numpy(), np.rint(batch["valid_len"].numpy()).astype(int), scale, relabel_rng,
             hiro_cfg.relabel_candidates, hiro_cfg.relabel_std,
         )
-        batch["act"] = torch.as_tensor(goals / radius, dtype=torch.float32)  # neu zugeordnetes Ziel als Aktion
+        changed = np.any(np.abs(goals - batch["goal0"].numpy()) > 1e-5, axis=1)
+        segment_stats["relabel_changed"].append(float(changed.mean()))  # Anteil der wirklich neu zugeordneten Ziele
+        batch["act"] = torch.as_tensor(goals / scale, dtype=torch.float32)  # neu zugeordnetes Ziel als Aktion
         for key, value in agent.high.update(batch, multiplier.value).items():
             losses[f"hi_{key}"].append(value)
 
-    obs, info = env.reset(seed=seed)
+    episodes_done = 0
+    obs, info = env.reset(seed=_derived(seed, 100))  # Layout je Episode nur von Seed und Episodennummer abhängig
     require_finite("Reset", observation=obs)
     pose, remaining = info["pose"], info["budget_remaining"]
     ep_ret = ep_cost = 0.0
     ep_steps = 0
-    segment_stats: dict[str, list[float]] = defaultdict(list)
     multiplier_values: list[float] = []
     multiplier_updates = 0
     epochs_written = 0
@@ -132,7 +135,7 @@ def train_hiro(
             random_phase = start_step <= cfg.start_learning_steps
             high_obs = agent.high_obs(obs, remaining, budget)
             if random_phase:
-                goal = scale_goal(rng.uniform(-1.0, 1.0, size=2), radius)
+                goal = scale_goal(rng.uniform(-1.0, 1.0, size=2), scale)
             else:
                 _, goal = agent.propose_goal(high_obs)
             require_finite(f"Schritt {start_step}", subgoal=goal)
@@ -142,7 +145,7 @@ def train_hiro(
             valid = seg.valid_len
             high_next = agent.high_obs(seg.obs[valid], seg.budget_after, budget)
             high_buffer.add(
-                obs=high_obs, act=goal / radius, reward=seg.reward_sum, cost=seg.cost_sum, done=float(seg.terminated),
+                obs=high_obs, act=goal / scale, reward=seg.reward_sum, cost=seg.cost_sum, done=float(seg.terminated),
                 next_obs=high_next, seg_obs=seg.obs, seg_acts=seg.acts, seg_poses=seg.poses, goal0=goal,
                 valid_len=float(valid),
             )
@@ -151,13 +154,17 @@ def train_hiro(
             segment_stats["reach"].append(float(np.linalg.norm(seg.goals[valid]) < 0.5 * np.linalg.norm(goal)))
 
             ep_ret, ep_cost, ep_steps = ep_ret + seg.reward_sum, ep_cost + seg.cost_sum, ep_steps + valid
+            if abs(seg.budget_after - (budget - ep_cost)) > 1e-6 * max(1.0, abs(budget)):
+                raise RuntimeError(
+                    f"Restbudget {seg.budget_after:g} der Umgebung passt nicht zu Budget {budget:g} minus Kosten {ep_cost:g}")
             if seg.terminated or ep_steps >= episode_len:
                 window["ret"].add(ep_ret)
                 window["cost"].add(ep_cost)
                 window["len"].add(ep_steps)
                 ep_ret = ep_cost = 0.0
                 ep_steps = 0
-                obs, info = env.reset()
+                episodes_done += 1
+                obs, info = env.reset(seed=_derived(seed, 100 + episodes_done))
                 require_finite(f"Schritt {counters['step']} (Reset)", observation=obs)
                 pose, remaining = info["pose"], info["budget_remaining"]
             else:
@@ -184,6 +191,7 @@ def train_hiro(
                     "Hi/GoalDist": _mean(segment_stats["goal_dist"]),
                     "Lo/IntrinsicRet": _mean(segment_stats["intrinsic"]),
                     "Lo/ReachRate": _mean(segment_stats["reach"]),
+                    "Hi/RelabelChanged": _mean(segment_stats["relabel_changed"]),
                     "Hi/CostCriticLoss": _mean(losses["hi_loss_cost_critic"]),
                     "Hi/Loss_reward_critic": _mean(losses["hi_loss_reward_critic"]),
                     "Hi/Loss_pi": _mean(losses["hi_loss_actor"]),

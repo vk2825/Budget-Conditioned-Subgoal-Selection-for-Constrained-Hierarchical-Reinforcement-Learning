@@ -1,17 +1,16 @@
 import numpy as np
 import pytest
 
-from chrl.hiro.goals import intrinsic_reward, low_obs, scale_goal
+from chrl.hiro.goals import clip_goal, intrinsic_reward, low_obs, scale_goal
 
 
-def test_scale_goal_norm_bounded_and_direction_kept():
-    goal = scale_goal(np.array([1.0, 1.0]), radius=2.0)
-    assert np.linalg.norm(goal) == pytest.approx(2.0)
-    assert np.degrees(np.arctan2(goal[1], goal[0])) == pytest.approx(45.0)
+def test_scale_goal_scales_each_axis_and_stays_in_the_square():
+    assert scale_goal(np.array([1.0, 1.0]), scale=2.0) == pytest.approx([2.0, 2.0])
+    assert scale_goal(np.array([-0.9, 0.5]), scale=2.0) == pytest.approx([-1.8, 1.0])
 
 
-def test_scale_goal_inside_radius_is_linear():
-    assert scale_goal(np.array([0.3, 0.4]), radius=2.0) == pytest.approx([0.6, 0.8])
+def test_scale_goal_is_linear_inside_the_square():
+    assert scale_goal(np.array([0.3, 0.4]), scale=2.0) == pytest.approx([0.6, 0.8])
 
 
 def test_intrinsic_reward_zero_at_goal_negative_elsewhere():
@@ -28,12 +27,9 @@ def test_low_obs_appends_goal():
 
 def test_scale_goal_rejects_nonfinite_action():
     with pytest.raises(ValueError):
-        scale_goal(np.array([np.nan, 0.0]), radius=2.0)
+        scale_goal(np.array([np.nan, 0.0]), scale=2.0)
 
 
-def test_clip_goal_limits_the_norm_batched_and_keeps_shorter_offsets():
-    from chrl.hiro.goals import clip_goal
-
-    clipped = clip_goal(np.array([[3.0, 4.0], [0.3, 0.4]]), radius=2.0)
-    assert clipped[0] == pytest.approx([1.2, 1.6]) and np.linalg.norm(clipped[0]) == pytest.approx(2.0)
-    assert clipped[1] == pytest.approx([0.3, 0.4])
+def test_clip_goal_limits_each_axis_batched_and_keeps_inner_offsets():
+    clipped = clip_goal(np.array([[3.0, 0.5], [-5.0, -5.0], [0.3, 0.4]]), scale=2.0)
+    assert clipped == pytest.approx(np.array([[2.0, 0.5], [-2.0, -2.0], [0.3, 0.4]]))

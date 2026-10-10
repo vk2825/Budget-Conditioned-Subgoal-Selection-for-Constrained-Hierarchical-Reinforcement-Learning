@@ -21,15 +21,15 @@ def _rotate(vectors: np.ndarray, heading: np.ndarray, inverse: bool) -> np.ndarr
 
 
 def candidate_goals(
-    achieved_ego: np.ndarray, goal_ego: np.ndarray, radius: float, n_random: int, std: float, rng: np.random.Generator
+    achieved_ego: np.ndarray, goal_ego: np.ndarray, scale: float, n_random: int, std: float, rng: np.random.Generator
 ) -> np.ndarray:
     """Kandidaten (..., n_random + 2, 2): ursprüngliches Ziel, erreichtes Ziel und `n_random` Gauß-Stichproben um das
-    erreichte Ziel, alle auf `radius` begrenzt. Führende Achsen (z. B. die Batch-Achse) bleiben erhalten."""
+    erreichte Ziel, alle auf das Quadrat [-scale, scale]^2 begrenzt. Führende Achsen (z. B. die Batch-Achse) bleiben erhalten."""
     achieved = np.asarray(achieved_ego, dtype=float)
     goal = np.asarray(goal_ego, dtype=float)
     noise = rng.normal(0.0, std, size=(*achieved.shape[:-1], n_random, 2))
     candidates = np.concatenate([goal[..., None, :], achieved[..., None, :], achieved[..., None, :] + noise], axis=-2)
-    return clip_goal(candidates, radius)
+    return clip_goal(candidates, scale)
 
 
 def propagate_goals(candidates: np.ndarray, poses: np.ndarray, k: int) -> np.ndarray:
@@ -45,7 +45,7 @@ def propagate_goals(candidates: np.ndarray, poses: np.ndarray, k: int) -> np.nda
 
 def relabel_arrays(
     low_actor, obs: np.ndarray, acts: np.ndarray, poses: np.ndarray, goal0: np.ndarray, valid_len: np.ndarray,
-    radius: float, rng: np.random.Generator, n_random: int = 6, std: float = 0.5,
+    scale: float, rng: np.random.Generator, n_random: int = 6, std: float = 0.5,
 ) -> np.ndarray:
     """Wie `relabel`, auf gestapelten Arrays: obs (B, k+1, D), acts (B, k, A), poses (B, k+1, 3), goal0 (B, 2)."""
     batch, k = acts.shape[:2]
@@ -56,7 +56,7 @@ def relabel_arrays(
     valid = np.arange(k)[None, :] < valid_len[:, None]  # (B, k)
 
     achieved = _rotate(poses[index, valid_len, :2] - poses[:, 0, :2], poses[:, 0, 2], inverse=True)
-    candidates = candidate_goals(achieved, goal0, radius, n_random, std, rng)  # (B, C, 2)
+    candidates = candidate_goals(achieved, goal0, scale, n_random, std, rng)  # (B, C, 2)
     ego = propagate_goals(candidates, poses, k)  # (B, C, k, 2)
     n_candidates = candidates.shape[1]
 
@@ -76,12 +76,12 @@ def relabel_arrays(
 
 
 def relabel(
-    low_actor, batch_segments: list[Segment], radius: float, *, rng: np.random.Generator, n_random: int = 6, std: float = 0.5,
+    low_actor, batch_segments: list[Segment], scale: float, *, rng: np.random.Generator, n_random: int = 6, std: float = 0.5,
 ) -> np.ndarray:
     """Neues Subziel je Segment, Form (len, 2). Die Segmente selbst bleiben unverändert."""
     return relabel_arrays(
         low_actor,
         np.stack([s.obs for s in batch_segments]), np.stack([s.acts for s in batch_segments]),
         np.stack([s.poses for s in batch_segments]), np.stack([s.goals[0] for s in batch_segments]),
-        np.array([s.valid_len for s in batch_segments]), radius, rng, n_random, std,
+        np.array([s.valid_len for s in batch_segments]), scale, rng, n_random, std,
     )

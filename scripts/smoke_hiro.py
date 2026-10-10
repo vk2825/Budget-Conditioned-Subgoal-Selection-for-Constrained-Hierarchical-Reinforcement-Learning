@@ -44,9 +44,18 @@ def main() -> None:
             problems.append("summary.json fehlt")
         else:
             summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
-            missing = REQUIRED_COLUMNS - set(pd.read_csv(run_dir / "progress.csv").columns)
+            rows = pd.read_csv(run_dir / "progress.csv")
+            missing = REQUIRED_COLUMNS - set(rows.columns)
             if missing:
                 problems.append(f"Spalten fehlen: {sorted(missing)}")
+            else:
+                learning = rows.iloc[1:]  # ab der zweiten Epoche muss gelernt werden
+                if rows["Metrics/LagrangeUpdates"].sum() <= 0:
+                    problems.append("der Multiplikator wurde nie aktualisiert")
+                losses = [c for c in rows.columns if c.startswith(("Hi/", "Lo/")) and c != "Lo/ReachRate"]
+                bad = [c for c in losses if not learning[c].map(pd.notna).all()]
+                if bad:
+                    problems.append(f"Spalten nach der ersten Epoche nicht endlich: {bad}")
             print(f"{name}: {summary['steps_per_s']:.1f} Schritte/s, Return {summary['final_return']:.2f}, "
                   f"Kosten {summary['final_cost']:.1f}, Multiplikator {summary['multiplier_mean_last_fifth']:.5f}")
         if problems:
