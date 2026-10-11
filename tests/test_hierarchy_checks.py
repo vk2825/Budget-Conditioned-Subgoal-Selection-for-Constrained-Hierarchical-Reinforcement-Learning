@@ -10,8 +10,9 @@ import torch
 import yaml
 
 from chrl.agents.config import load_agent_config
-from chrl.analysis.hierarchy_checks import (ReferenceController, check_rule, evaluate_run, low_level_success,
-                                            measure_low_level, reference_table, resolve_distances)
+from chrl.analysis.hierarchy_checks import (ReferenceController, check_rule, ensure_unique_result_paths,
+                                            env_cfg_for_run, evaluate_run, load_low_level, low_level_success,
+                                            measure_low_level, reference_table, resolve_distances, result_path)
 from chrl.hiro.agent import HiroAgent
 from chrl.hiro.config import load_hiro_config
 
@@ -250,9 +251,40 @@ def test_ratio_rule_fails_below_the_share_of_the_reference():
     assert not result["passed"] and len(result["reasons"]) == 1 and "0.5" in result["reasons"][0]
 
 
-def test_ratio_rule_does_not_demand_what_the_reference_cannot_reach():
+def test_ratio_rule_with_a_reference_that_reaches_nothing_gives_no_verdict_instead_of_a_pass():
     result = check_rule(_table([0.0, 0.0, 0.0]), RATIO_RULE, reference=_reference([0.0, 0.0, 0.0]))
-    assert result["passed"]
+    assert result["passed"] is None and any("nicht aussagekräftig" in reason for reason in result["reasons"])
+
+
+def test_ratio_rule_demands_nothing_where_the_reference_reaches_nothing_but_still_judges_the_rest():
+    ok = check_rule(_table([0.0, 0.5, 0.0]), RATIO_RULE, reference=_reference([0.0, 0.8, 0.0]))
+    bad = check_rule(_table([0.0, 0.1, 0.0]), RATIO_RULE, reference=_reference([0.0, 0.8, 0.0]))
+    assert ok["passed"] is True and bad["passed"] is False
+
+
+def test_a_reference_that_covers_other_distances_is_an_error():
+    with pytest.raises(ValueError):
+        check_rule(_table([0.5, 0.5, 0.5]), RATIO_RULE, reference=_reference([0.9, 0.9], distances=(0.5, 1.0)))
+    with pytest.raises(ValueError):
+        check_rule(_table([0.5, 0.5, 0.5]), RATIO_RULE, reference=_reference([0.9, 0.9, 0.9], distances=(0.5, 1.0, 3.0)))
+
+
+def test_a_reference_with_nan_is_an_error_and_not_a_pass():
+    with pytest.raises(ValueError):
+        check_rule(_table([0.5, 0.5, 0.5]), RATIO_RULE, reference=_reference([0.9, math.nan, 0.9]))
+
+
+@pytest.mark.parametrize("ratio", [0.0, -0.5])
+def test_a_ratio_that_demands_nothing_is_an_error(ratio):
+    with pytest.raises(ValueError):
+        check_rule(_table([0.5, 0.5, 0.5]), {"min_ratio": ratio}, reference=_reference([0.9, 0.9, 0.9]))
+
+
+def test_a_rate_that_equals_the_threshold_up_to_rounding_passes():
+    result = check_rule(_table([0.7 * 0.58], distances=(0.5,)), {"min_ratio": 0.7}, reference=_reference([0.58], distances=(0.5,)))
+    assert result["passed"] is True
+    assert check_rule(_table([0.2], distances=(0.5,)), {"min_success": {0.5: 0.2 + 1e-12}})["passed"] is True
+    assert check_rule(_table([0.2], distances=(0.5,)), {"min_success": {0.5: 0.2 + 1e-6}})["passed"] is False
 
 
 def test_ratio_rule_needs_a_reference():
@@ -265,13 +297,27 @@ def test_both_kinds_of_threshold_can_be_combined():
     assert not result["passed"]  # absolute Mindestquote 0.7 bei 0.5 nicht erreicht
 
 
-def _write_run(run_dir: Path) -> None:
+def _write_run(run_dir: Path, summary=True) -> None:
     cfg = load_agent_config(CONFIGS / "agent_sac_lag.yaml", {"hidden_sizes": [8, 8]})
     hiro = load_hiro_config(CONFIGS / "hiro.yaml")
     run_dir.mkdir(parents=True)
     (run_dir / "agent_config.json").write_text(json.dumps({**dataclasses.asdict(cfg), "config_hash": "x"}), encoding="utf-8")
     (run_dir / "hiro_config.json").write_text(json.dumps({**dataclasses.asdict(hiro), "config_hash": "y"}), encoding="utf-8")
     torch.save(HiroAgent(cfg, hiro, OBS_DIM, use_budget=True, seed=0).state_dict(), run_dir / "model.pt")
+    if summary:
+        (run_dir / "summary.json").write_text(json.dumps(
+            {"episode_len": 100, "budget": 25.0, "env_id": "SafetyPointGoal1-v0", "k": hiro.k}), encoding="utf-8")
+
+
+def test_load_low_level_takes_the_low_weights_and_not_the_high_ones(tmp_path):
+    _write_run(tmp_path / "run")
+    saved = torch.load(tmp_path / "run" / "model.pt", weights_only=False)
+    low = load_low_level(tmp_path / "run" / "model.pt", obs_dim=OBS_DIM)
+    for name, tensor in saved["low"]["actor"].items():
+        assert torch.equal(low.actor.state_dict()[name], tensor)
+    first = next(iter(saved["low"]["actor"]))
+    assert low.actor.state_dict()[first].shape != saved["high"]["actor"][first].shape or not torch.equal(
+        low.actor.state_dict()[first], saved["high"]["actor"][first])
 
 
 def test_low_level_success_loads_the_saved_low_level_and_reads_k_from_the_run(tmp_path):
@@ -281,6 +327,31 @@ def test_low_level_success_loads_the_saved_low_level_and_reads_k_from_the_run(tm
     assert df["distance"].tolist() == [0.5, 2.0]
     assert df["success_rate"].between(0, 1).all() and np.isfinite(df["mean_final_dist"]).all()
     assert not env.closed  # eine übergebene Umgebung gehört dem Aufrufer
+
+
+def test_env_settings_come_from_the_run_and_a_deviating_request_is_an_error(tmp_path):
+    _write_run(tmp_path / "run")
+    assert env_cfg_for_run(tmp_path / "run") == {"env_id": "SafetyPointGoal1-v0", "episode_len": 100, "budget": 25.0}
+    assert env_cfg_for_run(tmp_path / "run", episode_len=100, budget=25.0)["episode_len"] == 100
+    with pytest.raises(ValueError):
+        env_cfg_for_run(tmp_path / "run", episode_len=1000)
+    with pytest.raises(ValueError):
+        env_cfg_for_run(tmp_path / "run", budget=10.0)
+
+
+def test_env_settings_need_the_summary_of_a_finished_run(tmp_path):
+    _write_run(tmp_path / "run", summary=False)
+    with pytest.raises(FileNotFoundError):
+        env_cfg_for_run(tmp_path / "run")
+
+
+def test_result_files_of_runs_with_the_same_name_in_different_folders_do_not_collide(tmp_path):
+    a, b = tmp_path / "hiro_probe_k10" / "hiro_baseline_B25_T1000_s0", tmp_path / "hiro_probe_k25" / "hiro_baseline_B25_T1000_s0"
+    assert result_path(tmp_path, a) != result_path(tmp_path, b)
+    assert result_path(tmp_path, a).name == "hierarchy_hiro_probe_k10_hiro_baseline_B25_T1000_s0.json"
+    ensure_unique_result_paths([a, b], tmp_path)
+    with pytest.raises(ValueError):
+        ensure_unique_result_paths([a, a], tmp_path)
 
 
 def test_low_level_success_rejects_a_k_that_does_not_divide_the_episode(tmp_path):
@@ -301,7 +372,9 @@ def test_evaluate_run_reports_both_tables_with_distances_from_the_goal_scale_of_
     assert result["goal_scale"] == scale and result["k"] == load_hiro_config(CONFIGS / "hiro.yaml").k
     assert [row["distance"] for row in result["table"]] == pytest.approx(result["distances"])
     assert [row["distance"] for row in result["reference"]] == pytest.approx(result["distances"])
-    assert isinstance(result["passed"], bool) and isinstance(result["reasons"], list)
+    assert result["passed"] in (True, False, None) and isinstance(result["reasons"], list)
+    assert result["passed"] is not False or result["reasons"]  # ein Durchfall nennt immer einen Grund
+    assert result["run_dir"] == str(tmp_path / "run")
     assert not env.closed
 
 
@@ -315,11 +388,39 @@ def test_evaluate_run_only_measures_the_reference_when_the_rule_or_the_caller_as
     assert len(with_reference["reference"]) == 1
 
 
-def test_evaluate_run_without_thresholds_only_reports(tmp_path):
+def test_evaluate_run_fails_with_a_reason_when_the_minimum_cannot_be_met(tmp_path):
+    _write_run(tmp_path / "run")
+    impossible = {"distances": [0.5], "success_factor": 0.5, "n_goals": 2, "min_success": {0.5: 1.01}}
+    result = evaluate_run(tmp_path / "run", {"episode_len": 100}, impossible, seed=0, env=FakeEnv())
+    assert result["passed"] is False and result["reasons"]
+
+
+def test_evaluate_run_without_thresholds_is_an_error_unless_a_report_is_requested(tmp_path):
     _write_run(tmp_path / "run")
     rule = {"distance_fractions": [1.0], "success_factor": 0.5, "n_goals": 2}
-    result = evaluate_run(tmp_path / "run", {"episode_len": 100}, rule, seed=0, env=FakeEnv())
+    with pytest.raises(ValueError):
+        evaluate_run(tmp_path / "run", {"episode_len": 100}, rule, seed=0, env=FakeEnv())
+    result = evaluate_run(tmp_path / "run", {"episode_len": 100}, rule, seed=0, env=FakeEnv(), report_only=True)
     assert result["passed"] is None and result["reasons"] == [] and result["reference"] is not None
+
+
+@pytest.mark.parametrize("rule", [
+    {"distance_fractions": [1.0], "success_factor": 0.5, "n_goals": 2, "min_ration": 0.5},  # Tippfehler
+    {"distance_fractions": [1.0], "n_goals": 2, "min_ratio": 0.5},  # success_factor fehlt
+    {"distance_fractions": [1.0], "success_factor": 0.5, "min_ratio": 0.5},  # n_goals fehlt
+    {"distance_fractions": [1.0], "success_factor": 0.5, "n_goals": 2.5, "min_ratio": 0.5},
+    {"distance_fractions": [1.0], "success_factor": 0.5, "n_goals": 2, "min_success": {}},  # leer: keine Schwelle
+])
+def test_evaluate_run_rejects_rules_with_typos_missing_or_empty_entries(tmp_path, rule):
+    _write_run(tmp_path / "run")
+    with pytest.raises(ValueError):
+        evaluate_run(tmp_path / "run", {"episode_len": 100}, rule, seed=0, env=FakeEnv())
+
+
+def test_evaluate_run_needs_the_summary_of_a_finished_run(tmp_path):
+    _write_run(tmp_path / "run", summary=False)
+    with pytest.raises(FileNotFoundError):
+        evaluate_run(tmp_path / "run", {"episode_len": 100}, PROBE_RULE, seed=0, env=FakeEnv())
 
 
 def test_low_level_success_fails_clearly_without_the_run_files(tmp_path):

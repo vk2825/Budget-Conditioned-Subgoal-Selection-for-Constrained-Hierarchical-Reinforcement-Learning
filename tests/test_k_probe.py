@@ -1,3 +1,5 @@
+import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -5,7 +7,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from chrl.analysis.k_probe import choose_k
+from chrl.analysis.k_probe import choose_k, verify_runs
 
 RULE = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs" / "k_probe_rule.yaml").read_text(encoding="utf-8"))
 
@@ -25,7 +27,69 @@ FEASIBLE = [20.0, 22.0, 24.0]
 
 def test_committed_rule_has_the_registered_values():
     assert RULE == {"budget": 25.0, "cost_tolerance": 2.5, "min_seeds_feasible": 2, "tie_margin_std": 1.0,
-                    "tie_break": "larger_k"}
+                    "tie_break": "larger_k", "system": "hiro_baseline", "ks": [10, 25, 50], "seeds": 3,
+                    "steps": 1_000_000, "episode_len": 1000, "goal_scale_per_step": 0.03}
+
+
+def test_a_missing_run_makes_the_result_provisional():
+    tables = {10: _runs([5.0, 5.0, 5.0], FEASIBLE), 25: _runs([6.0, 6.0, 6.0], FEASIBLE, ["ok", "ok", "missing"])}
+    result = choose_k(tables, RULE)
+    assert result["incomplete"] == [25] and result["final"] is False and result["chosen_k"] == 10
+
+
+def test_a_complete_probe_is_final():
+    result = choose_k({10: _runs([5.0, 5.0, 5.0], FEASIBLE)}, RULE)
+    assert result["incomplete"] == [] and result["final"] is True
+
+
+def test_a_nan_return_makes_the_k_incomplete_and_not_eligible():
+    result = choose_k({10: _runs([5.0, math.nan, 5.0], FEASIBLE)}, RULE)
+    assert result["chosen_k"] is None and result["incomplete"] == [10]
+
+
+def test_negative_returns_and_zero_spread_are_handled():
+    tables = {10: _runs([-3.0, -3.0, -3.0], FEASIBLE), 25: _runs([-3.5, -3.5, -3.5], FEASIBLE)}
+    result = choose_k(tables, RULE)  # Streuung 0: nur das beste k ist im Gleichstand
+    assert result["tied"] == [10] and result["chosen_k"] == 10
+
+
+def _write_summary(root: Path, run_id: str, **values):
+    (root / run_id).mkdir(parents=True)
+    (root / run_id / "summary.json").write_text(json.dumps(values), encoding="utf-8")
+
+
+EXPECTED = {"k": 25, "algo": "hiro_baseline", "use_budget": False, "episode_len": 1000, "goal_scale": 0.75}
+GOOD = {"k": 25, "algo": "hiro_baseline", "use_budget": False, "episode_len": 1000, "goal_scale": 0.75}
+
+
+def test_runs_that_do_not_belong_to_the_k_of_their_folder_are_marked_as_mismatch(tmp_path):
+    runs = _runs([5.0, 6.0, 7.0], FEASIBLE)
+    _write_summary(tmp_path, runs["run_id"][0], **GOOD)
+    _write_summary(tmp_path, runs["run_id"][1], **{**GOOD, "k": 10, "goal_scale": 0.3})  # falsche hiro-config im Ordner k25
+    _write_summary(tmp_path, runs["run_id"][2], **GOOD)
+    checked = verify_runs(runs, tmp_path, EXPECTED)
+    assert checked["status"].tolist() == ["ok", "mismatch", "ok"]
+    assert math.isnan(checked["final_return"][1]) and checked["final_return"][0] == 5.0
+
+
+@pytest.mark.parametrize("deviation", [{"use_budget": True}, {"algo": "chrl"}, {"episode_len": 500}, {"goal_scale": 1.0}])
+def test_other_system_budget_input_episode_length_or_goal_scale_are_mismatches(tmp_path, deviation):
+    runs = _runs([5.0], FEASIBLE[:1])
+    _write_summary(tmp_path, runs["run_id"][0], **{**GOOD, **deviation})
+    assert verify_runs(runs, tmp_path, EXPECTED)["status"].tolist() == ["mismatch"]
+
+
+def test_a_missing_or_unreadable_summary_is_a_mismatch_and_not_a_crash(tmp_path):
+    runs = _runs([5.0, 6.0], FEASIBLE[:2])
+    (tmp_path / runs["run_id"][1]).mkdir()
+    (tmp_path / runs["run_id"][1] / "summary.json").write_text("{kaputt", encoding="utf-8")
+    assert verify_runs(runs, tmp_path, EXPECTED)["status"].tolist() == ["mismatch", "mismatch"]
+
+
+def test_runs_that_are_not_ok_are_left_as_they_are(tmp_path):
+    runs = _runs([5.0, 6.0], FEASIBLE[:2], ["ok", "missing"])
+    _write_summary(tmp_path, runs["run_id"][0], **GOOD)
+    assert verify_runs(runs, tmp_path, EXPECTED)["status"].tolist() == ["ok", "missing"]
 
 
 def test_highest_mean_return_wins_among_feasible_values_when_clearly_better():

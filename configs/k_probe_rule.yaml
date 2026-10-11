@@ -5,5 +5,14 @@ cost_tolerance: 2.5           # Endkosten (Mittel des letzten Fünftels) dürfen
 min_seeds_feasible: 2         # so viele der 3 Seeds müssen das Constraint erfüllen, sonst ist dieses k nicht zulässig
 tie_margin_std: 1.0           # liegt der mittlere Return eines zulässigen k höchstens eine Seed-Streuung unter dem besten, gilt das als Gleichstand
 tie_break: larger_k           # bei Gleichstand das größere k (Subziele in Hazard-Größe sind für RQ3 aussagekräftiger)
+# Der mittlere Return und seine Streuung zählen alle Seeds des k, auch einen Seed, der das Constraint verletzt.
 # Nur berichtet, entscheidet nicht: Lo/ReachRate, Hi/GoalDist, Hierarchie-Check (Low-Level gegen Referenzregler),
 # Durchsatz (Schritte pro Sekunde), Multiplikatorverlauf.
+
+# Aufbau der Probe (bisher Kommandozeilen-Standard, jetzt Teil der festgelegten Regel; Werte unverändert):
+system: hiro_baseline         # nur die Baseline, kein CHRL
+ks: [10, 25, 50]
+seeds: 3                      # Seeds 0 bis 2
+steps: 1000000                # Läufe mit weniger Schritten zählen nicht
+episode_len: 1000
+goal_scale_per_step: 0.03     # goal_scale = 0,03 m je Schritt mal k (gemessene Dauergeschwindigkeit des Point)

@@ -1,13 +1,18 @@
-"""k-Vergleich auswerten: wählt k nach der vorab festgelegten Regel (configs/k_probe_rule.yaml) aus den Läufen."""
+"""k-Vergleich auswerten: wählt k nach der vorab festgelegten Regel (configs/k_probe_rule.yaml) aus den Läufen.
+
+Exit-Code 0: endgültige Wahl. 1: kein k zulässig. 2: Abbruch oder unvollständige Läufe (Wahl nur vorläufig).
+Alle Parameter der Probe (k-Werte, Seeds, Schritte, Episodenlänge) stehen in der Regel, nicht auf der Kommandozeile.
+"""
 import argparse
 import json
 import sys
+import traceback
 from pathlib import Path
 
 import pandas as pd
 import yaml
 
-from chrl.analysis.k_probe import choose_k
+from chrl.analysis.k_probe import choose_k, verify_runs
 from chrl.analysis.pilot import load_pilot_summaries
 
 REPO = Path(__file__).resolve().parents[1]
@@ -20,21 +25,31 @@ def _last_fifth_mean(progress: Path, column: str) -> float:
     return float(rows[column].iloc[-max(1, len(rows) // 5):].mean())
 
 
-def _report(runs_dir: Path, run_ids: list[str]) -> dict:
-    """Nur berichtete Kennzahlen: Durchsatz und Hierarchie-Spalten (letztes Fünftel), Mittel über die vorhandenen Läufe."""
+def _report(runs_dir: Path, runs: pd.DataFrame) -> dict:
+    """Nur berichtete Kennzahlen: Durchsatz und Hierarchie-Spalten (letztes Fünftel), Mittel über die gültigen Läufe.
+
+    `n_reported` nennt, aus wie vielen Läufen die Hierarchie-Spalten gelesen werden konnten. Dateien, die nicht
+    lesbar sind, fehlen im Bericht und lassen die Auswertung nicht abstürzen.
+    """
     speed, reach, goal = [], [], []
-    for run_id in run_ids:
-        summary, progress = runs_dir / run_id / "summary.json", runs_dir / run_id / "progress.csv"
-        if summary.exists():
-            speed.append(float(json.loads(summary.read_text(encoding="utf-8")).get("steps_per_s", float("nan"))))
-        if progress.exists():
-            reach.append(_last_fifth_mean(progress, "Lo/ReachRate"))
-            goal.append(_last_fifth_mean(progress, "Hi/GoalDist"))
+    for run_id in runs.loc[runs["status"] == "ok", "run_id"]:
+        try:
+            speed.append(float(json.loads((runs_dir / run_id / "summary.json").read_text(encoding="utf-8"))["steps_per_s"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        try:
+            run_reach = _last_fifth_mean(runs_dir / run_id / "progress.csv", "Lo/ReachRate")
+            run_goal = _last_fifth_mean(runs_dir / run_id / "progress.csv", "Hi/GoalDist")
+        except (OSError, ValueError):  # leere oder halb geschriebene CSV (pandas-Fehler sind ValueError)
+            continue
+        reach.append(run_reach)
+        goal.append(run_goal)
 
     def mean(values: list[float]) -> float:
         return float(pd.Series(values, dtype=float).mean()) if values else float("nan")
 
-    return {"steps_per_s": mean(speed), "reach_rate_last_fifth": mean(reach), "goal_dist_last_fifth": mean(goal)}
+    return {"steps_per_s": mean(speed), "reach_rate_last_fifth": mean(reach), "goal_dist_last_fifth": mean(goal),
+            "n_reported": len(reach)}
 
 
 def _json_safe(value):
@@ -46,38 +61,54 @@ def _json_safe(value):
     return None if isinstance(value, float) and value != value else value
 
 
-def main() -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--runs-root", type=Path, default=REPO / "runs", help="enthält hiro_probe_k<k>/ je Wert von k")
-    p.add_argument("--ks", type=int, nargs="+", default=[10, 25, 50])
-    p.add_argument("--rule", type=Path, default=REPO / "configs" / "k_probe_rule.yaml")
-    p.add_argument("--steps", type=int, default=1_000_000)
-    p.add_argument("--seeds", type=int, default=3)
-    p.add_argument("--episode-len", type=int, default=1000)
-    p.add_argument("--out", type=Path, default=REPO / "results" / "k_probe.json")
-    args = p.parse_args()
-
+def evaluate(args: argparse.Namespace) -> int:
     rule = yaml.safe_load(args.rule.read_text(encoding="utf-8"))
-    run_ids = [f"hiro_baseline_B{rule['budget']:g}_T{args.episode_len}_s{seed}" for seed in range(args.seeds)]
+    if rule["seeds"] < rule["min_seeds_feasible"]:
+        raise ValueError(f"seeds={rule['seeds']} ist kleiner als min_seeds_feasible={rule['min_seeds_feasible']}")
+    run_ids = [f"{rule['system']}_B{rule['budget']:g}_T{rule['episode_len']}_s{seed}" for seed in range(rule["seeds"])]
     tables, reports = {}, {}
-    for k in args.ks:
+    for k in rule["ks"]:
         runs_dir = args.runs_root / f"hiro_probe_k{k}"
-        tables[k] = load_pilot_summaries(runs_dir, run_ids, args.steps, rule["budget"])
-        reports[k] = _report(runs_dir, run_ids)
+        runs = load_pilot_summaries(runs_dir, run_ids, rule["steps"], rule["budget"])
+        expected = {"k": k, "algo": rule["system"], "use_budget": False, "episode_len": rule["episode_len"],
+                    "goal_scale": rule["goal_scale_per_step"] * k}
+        tables[k] = verify_runs(runs, runs_dir, expected)
+        reports[k] = _report(runs_dir, tables[k])
     result = choose_k(tables, rule)
     for k, info in result["per_k"].items():
         info.update(reports[k])
     result["per_k"] = {str(k): info for k, info in result["per_k"].items()}  # JSON-Schlüssel sind Text
-    result.update(steps=args.steps, runs_root=str(args.runs_root))
+    result.update(runs_root=str(args.runs_root), allow_incomplete=args.allow_incomplete)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(_json_safe(result), indent=2, allow_nan=False), encoding="utf-8")
     for k, info in result["per_k"].items():
         status = "zulässig" if info["eligible"] else f"nicht zulässig ({info['reason']})"
         print(f"k={k}: Return {info['mean_return']:.2f} ± {info['std_return']:.2f}, Kosten {info['mean_cost']:.1f}, "
-              f"Seeds im Constraint {info['feasible_seeds']}/{info['n_runs']}, Reach {info['reach_rate_last_fifth']:.2f}, "
-              f"{info['steps_per_s']:.1f} Schritte/s, {status}")
+              f"Seeds im Constraint {info['feasible_seeds']}/{info['n_runs']}, Reach {info['reach_rate_last_fifth']:.2f} "
+              f"(aus {info['n_reported']} Läufen), {info['steps_per_s']:.1f} Schritte/s, {status}")
+    if not result["final"]:
+        print(f"VORLÄUFIG: unvollständige k {result['incomplete']}, keine endgültige Wahl.")
     print("Gewählt:", result["chosen_k"], "| Gleichstand:", result["tied"])
-    sys.exit(0 if result["chosen_k"] is not None else 1)
+    if not result["final"] and not args.allow_incomplete:
+        return 2
+    return 0 if result["chosen_k"] is not None else 1
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--runs-root", type=Path, default=REPO / "runs", help="enthält hiro_probe_k<k>/ je Wert von k")
+    p.add_argument("--rule", type=Path, default=REPO / "configs" / "k_probe_rule.yaml")
+    p.add_argument("--out", type=Path, default=REPO / "results" / "k_probe.json")
+    p.add_argument("--allow-incomplete", action="store_true",
+                   help="auch mit unvollständigen k Exit-Code 0/1 statt 2 (die Wahl bleibt als vorläufig markiert)")
+    args = p.parse_args()
+    args.out.unlink(missing_ok=True)  # ein altes Ergebnis darf nach einem Abbruch nicht gültig aussehen
+    try:
+        code = evaluate(args)
+    except Exception:
+        traceback.print_exc()
+        sys.exit(2)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
