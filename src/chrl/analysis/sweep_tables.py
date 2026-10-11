@@ -111,7 +111,7 @@ def cell_table(df: pd.DataFrame, rule: dict) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=CELL_COLUMNS)
 
 
-def _effect_sizes(diffs: np.ndarray) -> tuple[float, float]:
+def effect_sizes(diffs: np.ndarray) -> tuple[float, float]:
     """(d_z, Hedges g) der Differenzen: d_z = Mittel / Streuung (ddof 1), g = d_z * J mit J = 1 - 3 / (4 (n - 1) - 1).
 
     Weniger als 2 Paare: NaN. Haben alle Differenzen denselben Wert, ist die Streuung 0: d_z = 0 bei Differenz 0,
@@ -141,7 +141,7 @@ def paired_difference(df: pd.DataFrame, metric: str, rule: dict) -> pd.DataFrame
         ci_low = ci_high = math.nan
         if len(diffs) >= 2:
             ci_low, ci_high = bootstrap_ci(diffs, rule["n_boot"], rule["alpha"], rule["bootstrap_seed"])
-        d_z, hedges_g = _effect_sizes(diffs)
+        d_z, hedges_g = effect_sizes(diffs)
         rows.append({"budget": budget, "episode_len": episode_len, "metric": metric,
                      "mean_diff": float(diffs.mean()) if len(diffs) else math.nan, "ci_low": ci_low, "ci_high": ci_high,
                      "d_z": d_z, "hedges_g": hedges_g, "n_pairs": len(diffs), "incomplete": len(diffs) < rule["min_seeds"]})

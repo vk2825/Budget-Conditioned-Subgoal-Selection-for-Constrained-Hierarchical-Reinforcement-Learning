@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from chrl.analysis.sweep_tables import cell_table, load_sweep, paired_difference
+from chrl.analysis.sweep_tables import cell_table, effect_sizes, load_sweep, paired_difference
 from chrl.launch.matrix import expand_matrix
 
 REPO = Path(__file__).resolve().parents[1]
@@ -325,6 +325,13 @@ def test_constant_nonzero_difference_has_no_infinite_effect_size():
     row = _only(paired_difference(_frame(_cell_rows([1.0] * 5, [1.1] * 5)), "ret", RULE), budget=25.0, episode_len=1000)
     assert row["mean_diff"] == pytest.approx(0.1) and math.isnan(row["d_z"]) and math.isnan(row["hedges_g"])
     assert not np.isinf(row[["d_z", "hedges_g"]].astype(float)).any()
+
+
+def test_effect_sizes_helper_is_public_and_matches_the_known_values():
+    d_z, hedges_g = effect_sizes(np.array([1.0, 2.0, 3.0, 4.0, 5.0]))
+    assert d_z == pytest.approx(3.0 / math.sqrt(2.5)) and hedges_g == pytest.approx(0.8 * d_z)
+    assert effect_sizes(np.array([0.0, 0.0, 0.0])) == (0.0, 0.0)
+    assert all(math.isnan(v) for v in effect_sizes(np.array([1.0])))
 
 
 def test_fewer_than_two_pairs_give_nan_effect_size_and_interval():
