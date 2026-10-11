@@ -28,7 +28,7 @@ _TOLERANCE = 1e-9  # Rundung beim Vergleich von Quoten
 _RULE_KEYS = {"distances", "distance_fractions", "success_factor", "n_goals", "min_success", "min_ratio"}
 
 
-class _Deterministic:
+class DeterministicPolicy:
     """Das Low-Level ohne Aktionsrauschen (`run_segment` fragt sonst stochastisch)."""
 
     def __init__(self, agent):
@@ -56,7 +56,7 @@ def measure_low_level(env, low_agent, k: int, distances: Sequence[float], n_goal
         raise ValueError(f"Die Zielentfernungen müssen positive Zahlen sein, sind {distances}")
     if not success_factor > 0:
         raise ValueError(f"success_factor muss positiv sein, ist {success_factor}")
-    agent = _Deterministic(low_agent)
+    agent = DeterministicPolicy(low_agent)
     angles = np.random.default_rng(_derived(seed, 1)).uniform(0.0, 2.0 * np.pi, size=n_goals)
     rng = np.random.default_rng(_derived(seed, 2))  # nur für `run_segment`, Aktionen sind nie zufällig
     rows = []
@@ -81,7 +81,7 @@ def _read_json(path: Path) -> dict:
     return data
 
 
-def _load_configs(run_dir: Path) -> tuple[AgentConfig, HiroConfig]:
+def load_run_configs(run_dir: Path) -> tuple[AgentConfig, HiroConfig]:
     agent_raw = _read_json(Path(run_dir) / "agent_config.json")
     agent_raw["hidden_sizes"] = tuple(agent_raw["hidden_sizes"])
     return AgentConfig(**agent_raw), HiroConfig(**_read_json(Path(run_dir) / "hiro_config.json"))
@@ -97,7 +97,7 @@ def _open_env(env_cfg: dict):
 def load_low_level(model_path: Path, obs_dim: int) -> SACAgent:
     """Das Low-Level (Schlüssel `low` in `model.pt`) mit den Einstellungen aus dem Laufordner laden."""
     model_path = Path(model_path)
-    cfg, _ = _load_configs(model_path.parent)
+    cfg, _ = load_run_configs(model_path.parent)
     low = SACAgent(cfg, obs_dim + _GOAL_DIM, _ACT_DIM, use_cost=False, seed=0)
     low.load_state_dict(torch.load(model_path, weights_only=False)["low"])
     return low
@@ -138,7 +138,7 @@ def low_level_success(model_path: Path, env_cfg: dict, distances: Sequence[float
     Umgebung gehört dem Aufrufer, eine selbst erzeugte wird geschlossen.
     """
     model_path = Path(model_path)
-    _, hiro = _load_configs(model_path.parent)
+    _, hiro = load_run_configs(model_path.parent)
     validate_horizon(int(env_cfg["episode_len"]), hiro.k)
     owns_env = env is None
     if owns_env:
@@ -267,7 +267,7 @@ def evaluate_run(run_dir: Path, env_cfg: dict, rule: dict, seed: int, env=None, 
     has_threshold = _validate_rule(rule, report_only)
     if not (run_dir / "summary.json").exists():
         raise FileNotFoundError(f"{run_dir / 'summary.json'} fehlt: der Lauf ist nicht fertig oder fehlgeschlagen")
-    _, hiro = _load_configs(run_dir)
+    _, hiro = load_run_configs(run_dir)
     distances = resolve_distances(rule, hiro.goal_scale)
     n_goals, factor = int(rule["n_goals"]), float(rule["success_factor"])
     owns_env = env is None

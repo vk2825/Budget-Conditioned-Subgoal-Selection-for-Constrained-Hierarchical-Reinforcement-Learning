@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from chrl.analysis.clearance import hazard_clearance, subgoal_world
-from chrl.analysis.hierarchy_checks import _Deterministic
+from chrl.analysis.hierarchy_checks import DeterministicPolicy
 from chrl.envs.sim_access import get_hazards
 from chrl.guards import require_finite
 from chrl.hiro.agent import HiroAgent
@@ -46,7 +46,7 @@ def evaluate_policy(
     validate_horizon(episode_len, k)
     if n_episodes < 1:
         raise ValueError(f"n_episodes muss mindestens 1 sein, ist {n_episodes}")
-    low = _Deterministic(agent.low)
+    low = DeterministicPolicy(agent.low)
     rng = np.random.default_rng(0)  # nur für `run_segment`, Aktionen sind hier nie zufällig
     episodes, decisions = [], []
     for episode in range(n_episodes):
