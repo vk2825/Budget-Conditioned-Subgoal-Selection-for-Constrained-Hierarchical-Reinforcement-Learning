@@ -87,7 +87,7 @@ def load_run_configs(run_dir: Path) -> tuple[AgentConfig, HiroConfig]:
     return AgentConfig(**agent_raw), HiroConfig(**_read_json(Path(run_dir) / "hiro_config.json"))
 
 
-def _open_env(env_cfg: dict):
+def open_env(env_cfg: dict):
     from chrl.envs.factory import make_env  # erst hier: lädt den Simulator
 
     return make_env(env_cfg.get("env_id", "SafetyPointGoal1-v0"), int(env_cfg["episode_len"]),
@@ -142,7 +142,7 @@ def low_level_success(model_path: Path, env_cfg: dict, distances: Sequence[float
     validate_horizon(int(env_cfg["episode_len"]), hiro.k)
     owns_env = env is None
     if owns_env:
-        env = _open_env(env_cfg)
+        env = open_env(env_cfg)
     try:
         low = load_low_level(model_path, env.observation_space.shape[0])
         return measure_low_level(env, low, hiro.k, distances, n_goals, seed, success_factor)
@@ -273,7 +273,7 @@ def evaluate_run(run_dir: Path, env_cfg: dict, rule: dict, seed: int, env=None, 
     owns_env = env is None
     if owns_env:
         validate_horizon(int(env_cfg["episode_len"]), hiro.k)
-        env = _open_env(env_cfg)
+        env = open_env(env_cfg)
     try:
         table = low_level_success(run_dir / "model.pt", env_cfg, distances, n_goals, seed, factor, env=env)
         reference = None
