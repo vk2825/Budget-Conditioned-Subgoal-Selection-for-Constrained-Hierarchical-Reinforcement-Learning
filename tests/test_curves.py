@@ -12,6 +12,7 @@ import yaml
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+import chrl.analysis.curves as curves_module  # noqa: E402
 from chrl.analysis.curves import cell_bands, curve_band, load_group_curves, plot_cell  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -87,12 +88,24 @@ def test_band_resamples_the_same_runs_in_every_epoch():
     assert width[0] > 0
 
 
-def test_band_of_a_chunked_bootstrap_does_not_depend_on_the_chunking():
-    rng = np.random.default_rng(2)
-    curves = pd.DataFrame(rng.normal(size=(EPOCHS, 4)))
-    one = curve_band(curves, n_boot=2500, seed=1)
-    pd.testing.assert_frame_equal(one, curve_band(curves, n_boot=2500, seed=1))
-    assert one["ci_low"].notna().all()
+def _unchunked_band(curves: pd.DataFrame, n_boot: int, seed: int) -> pd.DataFrame:
+    """Referenz ohne Zerlegung: alle Ziehungen auf einmal, gleiche Indexmatrix wie `curve_band`."""
+    values = curves.to_numpy(dtype=float)
+    idx = np.random.default_rng(seed).integers(0, values.shape[1], size=(n_boot, values.shape[1]))
+    low, high = np.percentile(values[:, idx].mean(axis=2), [2.5, 97.5], axis=1)
+    return pd.DataFrame({"epoch": np.arange(len(values)), "mean": values.mean(axis=1), "ci_low": low, "ci_high": high,
+                         "n_runs": values.shape[1]})
+
+
+def test_band_of_a_chunked_bootstrap_equals_an_unchunked_reference(monkeypatch):
+    curves = pd.DataFrame(np.random.default_rng(2).normal(size=(EPOCHS, 4)))
+    n_boot = 52  # nicht durch die Blockgröße 7 teilbar: der letzte Block ist kürzer (3 Ziehungen)
+    reference = _unchunked_band(curves, n_boot, seed=1)
+    default = curve_band(curves, n_boot=n_boot, seed=1)  # ein einziger Block
+    monkeypatch.setattr(curves_module, "_CHUNK", 7)
+    chunked = curve_band(curves, n_boot=n_boot, seed=1)
+    pd.testing.assert_frame_equal(default, reference)
+    pd.testing.assert_frame_equal(chunked, reference)
 
 
 def test_band_without_runs_or_with_bad_input_is_an_error():
