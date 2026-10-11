@@ -17,13 +17,25 @@ from chrl.analysis.metrics import bootstrap_ci
 from chrl.launch.matrix import expand_matrix
 
 SUMMARY_FILE = "eval_summary.json"  # wie in chrl.eval.run (dort nicht importiert: das lädt torch)
+# Tabellen der Bewertung: Präfix der Schlüssel in eval_summary.json -> Dateiname (wie in chrl.eval.run)
+_TABLES = (("episodes", "eval_episodes.csv"), ("decisions", "eval_decisions.csv"))
 BASELINE, CHRL = "hiro_baseline", "chrl"
 # Spalte der Tabelle -> Schlüssel in eval_summary.json
 _METRIC_KEYS = {"ret": "mean_return", "cost": "mean_cost", "satisfaction_rate": "satisfaction_rate"}
 _REQUIRED_KEYS = ("mean_return", "mean_cost", "satisfaction_rate", "n_episodes", "seed_base", "k", "goal_scale",
-                  "use_budget", "model_total_steps", "model_sha256", "episode_len", "budget", "env_id")
+                  "use_budget", "model_total_steps", "model_sha256", "episode_len", "budget", "env_id",
+                  "eval_version", "config_hash", "hiro_config_hash", "git_commit", "git_dirty", "algo", "episodes_rows",
+                  "decisions_rows", "episodes_sha256", "decisions_sha256")
 _NUMERIC_KEYS = ("mean_return", "mean_cost", "satisfaction_rate", "n_episodes", "seed_base", "model_total_steps",
-                 "episode_len", "budget")
+                 "episode_len", "budget", "k", "goal_scale", "eval_version", "episodes_rows", "decisions_rows")
+_TEXT_KEYS = ("model_sha256", "env_id", "config_hash", "hiro_config_hash", "git_commit", "algo", "episodes_sha256",
+              "decisions_sha256")
+_BOOL_KEYS = ("use_budget", "git_dirty")
+# Angaben, die nur geprüft werden, wenn die Regel einen Wert nennt (null: nur Einheitlichkeit über die Matrix)
+_RULE_PINNED_KEYS = ("k", "goal_scale", "env_id")
+# Müssen unter den sonst gültigen Läufen über die ganze Matrix gleich sein; git_commit und git_dirty werden nur
+# festgehalten, nicht geprüft.
+UNIFORM_KEYS = ("config_hash", "hiro_config_hash", "k", "goal_scale", "env_id", "model_total_steps")
 RUN_COLUMNS = ["run_id", "system", "budget", "episode_len", "seed", "status", "reason", "ret", "cost", "satisfaction_rate"]
 CELL_COLUMNS = ["system", "budget", "episode_len", "metric", "mean", "ci_low", "ci_high", "n_seeds", "n_expected",
                 "incomplete"]
@@ -57,11 +69,70 @@ def _read_summary(path: Path) -> tuple[dict | None, str]:
     if missing:
         return None, f"Schlüssel fehlt: {', '.join(missing)}"
     bad = [key for key in _NUMERIC_KEYS if not _is_finite_number(content[key])]
-    if not isinstance(content["use_budget"], bool):
-        bad.append("use_budget")
+    bad += [key for key in _TEXT_KEYS if not isinstance(content[key], str)]
+    bad += [key for key in _BOOL_KEYS if not isinstance(content[key], bool)]
     if bad:
-        return None, f"kein gültiger Wert (Zahl bzw. true/false erwartet): {', '.join(bad)}"
+        return None, f"kein gültiger Wert (Zahl, Text bzw. true/false erwartet): {', '.join(bad)}"
     return content, ""
+
+
+def _table_problems(run_dir: Path, content: dict) -> list[str]:
+    """Gründe, warum die Tabellen nicht die sind, die zur Zusammenfassung geschrieben wurden (leer: sie sind es)."""
+    reasons = []
+    for prefix, name in _TABLES:
+        path = run_dir / name
+        if not path.is_file():
+            reasons.append(f"{name} fehlt")
+            continue
+        try:
+            rows, sha = csv_fingerprint(path.read_bytes())
+        except OSError as error:
+            reasons.append(f"{name} nicht lesbar: {type(error).__name__}: {error}")
+            continue
+        if rows != content[f"{prefix}_rows"]:
+            reasons.append(f"{name} hat {rows} Datenzeilen, eval_summary.json nennt {content[f'{prefix}_rows']}")
+        elif sha != content[f"{prefix}_sha256"]:
+            reasons.append(f"{name}: SHA-256 weicht von eval_summary.json ab (Datei verändert)")
+    return reasons
+
+
+def _stale_reasons(run_dir: Path, content: dict) -> list[str]:
+    """Gründe, warum die Bewertung nicht zum jetzigen Trainingsstand gehört (leer: sie gehört dazu).
+
+    Jedes `model.pt` wird dabei genau einmal gelesen.
+    """
+    reasons = []
+    model = run_dir / "model.pt"
+    if not model.is_file():
+        reasons.append("model.pt fehlt (Lauf neu gestartet oder nicht fertig)")
+    else:
+        try:
+            if hashlib.sha256(model.read_bytes()).hexdigest() != content["model_sha256"]:
+                reasons.append("model.pt hat einen anderen SHA-256 als das bewertete Modell (neu trainiert?)")
+        except OSError as error:
+            reasons.append(f"model.pt nicht lesbar: {type(error).__name__}: {error}")
+    train_path = run_dir / "summary.json"
+    if not train_path.is_file():
+        reasons.append("summary.json des Trainings fehlt (Lauf neu gestartet oder nicht fertig)")
+        return reasons
+    try:
+        train = json.loads(train_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        reasons.append(f"summary.json des Trainings nicht lesbar: {type(error).__name__}: {error}")
+        return reasons
+    if not isinstance(train, dict) or "total_steps" not in train:
+        reasons.append("summary.json des Trainings nennt total_steps nicht")
+    elif train["total_steps"] != content["model_total_steps"]:
+        reasons.append(f"total_steps {train['total_steps']} in summary.json, die Bewertung nennt model_total_steps "
+                       f"{content['model_total_steps']}")
+    return reasons
+
+
+def _same(value, wanted) -> bool:
+    """Gleich; Zahlen bis auf Rundung (goal_scale = 0,03 * k ist nicht exakt 0,75)."""
+    if _is_finite_number(value) and _is_finite_number(wanted):
+        return math.isclose(value, wanted, rel_tol=1e-9)
+    return value == wanted
 
 
 def _mismatches(content: dict, spec, rule: dict) -> list[str]:
@@ -76,28 +147,70 @@ def _mismatches(content: dict, spec, rule: dict) -> list[str]:
         reasons.append(f"n_episodes {content['n_episodes']} statt {rule['n_episodes']}")
     if content["seed_base"] != rule["seed_base"]:
         reasons.append(f"seed_base {content['seed_base']} statt {rule['seed_base']}")
-    if rule["steps"] is not None and content["model_total_steps"] < rule["steps"]:
-        reasons.append(f"model_total_steps {content['model_total_steps']} unter {rule['steps']}")
+    if rule["steps"] is not None and content["model_total_steps"] != rule["steps"]:
+        reasons.append(f"model_total_steps {content['model_total_steps']} statt {rule['steps']}")
+    if content["eval_version"] != rule["eval_version"]:
+        reasons.append(f"eval_version {content['eval_version']} statt {rule['eval_version']}")
+    for key in _RULE_PINNED_KEYS:
+        if rule[key] is not None and not _same(content[key], rule[key]):
+            reasons.append(f"{key} {content[key]} statt {rule[key]}")
     return reasons
 
 
+def _uniformity_problems(contents: list[dict]) -> list[str]:
+    """Schlüssel aus `UNIFORM_KEYS`, die über die Läufe mehr als einen Wert haben, mit den Werten und ihrer Häufigkeit."""
+    problems = []
+    for key in UNIFORM_KEYS:
+        counts: dict = {}
+        for content in contents:
+            counts[content[key]] = counts.get(content[key], 0) + 1
+        if len(counts) > 1:
+            values = ", ".join(f"{value} ({n} Läufe)" for value, n in sorted(counts.items(), key=lambda item: str(item[0])))
+            problems.append(f"{key} nicht einheitlich über die Matrix: {values}")
+    return problems
+
+
 def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
-    """Eine Zeile je Lauf der Matrix. Status: `ok`, `missing` (Ordner oder Datei fehlt), `corrupt` (unlesbar oder unvollständig
-    oder keine endliche Zahl) oder `mismatch` (gültig, passt aber nicht zu Matrixzeile oder Regel). Kennzahlen nur bei `ok`."""
+    """Eine Zeile je Lauf der Matrix mit Status und Grund; Kennzahlen nur bei `ok`.
+
+    Status, in dieser Reihenfolge geprüft:
+    - `missing`: Ordner oder `eval_summary.json` fehlt,
+    - `corrupt`: `eval_summary.json` unlesbar, unvollständig oder mit ungültigem Wert, oder eine der beiden Tabellen fehlt
+      bzw. hat eine andere Zeilenzahl oder einen anderen SHA-256 als in `eval_summary.json`,
+    - `stale`: die Bewertung gehört nicht zum jetzigen Trainingsstand (`model.pt` oder `summary.json` fehlt, anderer
+      SHA-256 von `model.pt`, `total_steps` der `summary.json` ungleich `model_total_steps`),
+    - `mismatch`: passt nicht zu Matrixzeile oder Regel (`n_episodes`, `seed_base`, `eval_version`, `steps` und `k`,
+      `goal_scale`, `env_id`, wenn die Regel sie nennt),
+    - `ok`: sonst. Zuletzt müssen die `ok`-Läufe in `UNIFORM_KEYS` übereinstimmen; hat ein Schlüssel mehrere Werte, werden
+      alle `ok`-Läufe `mismatch` (streng mit Absicht: welcher Lauf der falsche ist, lässt sich nicht entscheiden).
+    """
     runs_dir = Path(runs_dir)
-    rows = []
+    rows, ok_contents = [], []
     for spec in expand_matrix(matrix):
-        content, reason = _read_summary(runs_dir / spec.run_id / SUMMARY_FILE)
+        run_dir = runs_dir / spec.run_id
+        content, reason = _read_summary(run_dir / SUMMARY_FILE)
+        status = "ok"
         if content is None:
             status = "missing" if reason.startswith("fehlt") else "corrupt"
-        elif reasons := _mismatches(content, spec, rule):
-            status, reason, content = "mismatch", "; ".join(reasons), None
         else:
-            status = "ok"
-        metrics = {column: float(content[key]) if content else math.nan for column, key in _METRIC_KEYS.items()}
+            for name, check in (("corrupt", lambda: _table_problems(run_dir, content)),
+                                ("stale", lambda: _stale_reasons(run_dir, content)),
+                                ("mismatch", lambda: _mismatches(content, spec, rule))):
+                if reasons := check():
+                    status, reason = name, "; ".join(reasons)
+                    break
+        if status == "ok":
+            ok_contents.append(content)
+        metrics = {column: float(content[key]) if status == "ok" else math.nan for column, key in _METRIC_KEYS.items()}
         rows.append({"run_id": spec.run_id, "system": spec.system, "budget": spec.budget,
                      "episode_len": spec.episode_len, "seed": spec.seed, "status": status, "reason": reason, **metrics})
-    return pd.DataFrame(rows, columns=RUN_COLUMNS)
+    df = pd.DataFrame(rows, columns=RUN_COLUMNS)
+    if problems := _uniformity_problems(ok_contents):
+        ok = df["status"] == "ok"
+        df.loc[ok, "status"] = "mismatch"
+        df.loc[ok, "reason"] = "; ".join(problems)
+        df.loc[ok, list(_METRIC_KEYS)] = math.nan
+    return df
 
 
 def cell_table(df: pd.DataFrame, rule: dict) -> pd.DataFrame:

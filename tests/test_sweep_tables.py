@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -22,24 +23,59 @@ CELL = (25.0, 1000)
 
 # ---------- Hilfen ----------
 
+NEW_KEYS = ["eval_version", "config_hash", "hiro_config_hash", "git_commit", "git_dirty", "algo", "episodes_rows",
+            "decisions_rows", "episodes_sha256", "decisions_sha256"]
+# Tabellen wie von pandas unter Windows geschrieben (CRLF), mit bekannter Zahl der Datenzeilen
+TABLES = {"episodes": ("eval_episodes.csv", "episode,ret,cost\r\n0,1.5,2.0\r\n1,3.0,4.0\r\n"),
+          "decisions": ("eval_decisions.csv", "episode,decision,b_frac\r\n0,0,1.0\r\n0,1,0.5\r\n1,0,1.0\r\n")}
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def _summary(system="hiro_baseline", budget=25.0, episode_len=1000, ret=5.0, cost=20.0, sat=0.5, **over):
     return {"mean_return": ret, "mean_cost": cost, "satisfaction_rate": sat, "n_episodes": 100, "seed_base": 1_000_000,
             "k": 25, "goal_scale": 0.75, "use_budget": system == "chrl", "model_total_steps": 1000, "model_sha256": "ab",
-            "episode_len": episode_len, "budget": budget, "env_id": "SafetyPointGoal1-v0", **over}
+            "episode_len": episode_len, "budget": budget, "env_id": "SafetyPointGoal1-v0", "eval_version": 1,
+            "config_hash": "c0ffee", "hiro_config_hash": "beef01", "git_commit": "0123abc", "git_dirty": False,
+            "algo": system, "episodes_rows": 2, "decisions_rows": 3, "episodes_sha256": "", "decisions_sha256": "", **over}
 
 
-def _write_run(root: Path, spec, **over):
+def _write_run(root: Path, spec, train=None, **over):
+    """Fertiger, bewerteter Lauf wie von scripts/train_hiro.py und chrl.eval.run geschrieben: `model.pt`, `summary.json`,
+    beide Tabellen und `eval_summary.json` mit echten SHA-256. `over` ändert die Bewertung, `train` die summary.json."""
     run = root / spec.run_id
     run.mkdir(parents=True, exist_ok=True)
-    (run / "eval_summary.json").write_text(
-        json.dumps(_summary(spec.system, spec.budget, spec.episode_len, **over)), encoding="utf-8")
+    model = f"Modell {spec.run_id}".encode("utf-8")
+    (run / "model.pt").write_bytes(model)
+    hashes = {"model_sha256": _sha(model)}
+    for prefix, (name, text) in TABLES.items():
+        (run / name).write_bytes(text.encode("utf-8"))
+        hashes[f"{prefix}_sha256"] = _sha(text.encode("utf-8"))  # Zeilenzahlen 2 und 3 stehen fest in _summary
+    content = _summary(spec.system, spec.budget, spec.episode_len, **{**hashes, **over})
+    (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
+    train_summary = {"total_steps": content["model_total_steps"], "algo": spec.system, **(train or {})}
+    (run / "summary.json").write_text(json.dumps(train_summary), encoding="utf-8")
 
 
-def _write_all(root: Path, value=lambda spec: {}, skip=()):
-    """Alle 50 Läufe der Matrix; `value(spec)` liefert Überschreibungen, `skip` sind run_ids ohne Datei."""
+def _write_all(root: Path, value=lambda spec: {}, skip=(), train=lambda spec: {}):
+    """Alle 50 Läufe der Matrix; `value(spec)` liefert Überschreibungen der Bewertung, `train(spec)` der summary.json,
+    `skip` sind run_ids ohne Ordner."""
     for spec in expand_matrix(MATRIX):
         if spec.run_id not in skip:
-            _write_run(root, spec, **value(spec))
+            _write_run(root, spec, train(spec), **value(spec))
+
+
+def _edit_summary(root: Path, spec, **values):
+    path = root / spec.run_id / "eval_summary.json"
+    content = json.loads(path.read_text(encoding="utf-8"))
+    content.update(values)
+    path.write_text(json.dumps(content), encoding="utf-8")
+
+
+def _row(df, spec):
+    return df[df["run_id"] == spec.run_id].iloc[0]
 
 
 def _frame(rows):
@@ -72,7 +108,8 @@ def _only(table, **conditions):
 def test_committed_rule_has_the_registered_values():
     assert RULE == {
         "metrics": ["ret", "cost", "satisfaction_rate"], "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0,
-        "min_seeds": 5, "n_episodes": 100, "seed_base": 1_000_000, "steps": None,
+        "min_seeds": 5, "n_episodes": 100, "seed_base": 1_000_000, "steps": None, "eval_version": 1, "k": None,
+        "goal_scale": None, "env_id": None,
         "rq1_cell": {"budget": 25, "episode_len": 1000},
         "rq2_budget_cells": [{"budget": 10, "episode_len": 1000}, {"budget": 25, "episode_len": 1000},
                              {"budget": 50, "episode_len": 1000}],
@@ -134,7 +171,7 @@ def test_unreadable_or_non_object_files_are_corrupt(tmp_path, damage):
 
 
 @pytest.mark.parametrize("key", ["mean_return", "mean_cost", "satisfaction_rate", "n_episodes", "seed_base", "use_budget",
-                                 "model_total_steps", "episode_len", "budget"])
+                                 "model_total_steps", "episode_len", "budget", *NEW_KEYS])
 def test_a_missing_key_is_corrupt(tmp_path, key):
     _write_all(tmp_path)
     spec = expand_matrix(MATRIX)[0]
@@ -185,18 +222,156 @@ def test_chrl_runs_must_have_use_budget_true_and_baseline_runs_false(tmp_path):
     assert df[df["run_id"] == chrl_spec.run_id]["status"].tolist() == ["mismatch"]
 
 
-def test_steps_are_only_checked_when_the_rule_names_them(tmp_path):
+def test_steps_are_only_checked_when_the_rule_names_them_and_must_be_equal(tmp_path):
     _write_all(tmp_path, lambda spec: {"model_total_steps": 500})
     assert (load_sweep(tmp_path, MATRIX, RULE)["status"] == "ok").all()  # steps: null
     df = load_sweep(tmp_path, MATRIX, {**RULE, "steps": 1000})
-    assert (df["status"] == "mismatch").all()
-    assert (load_sweep(tmp_path, MATRIX, {**RULE, "steps": 500})["status"] == "ok").all()  # genau die Mindestzahl zählt
+    assert (df["status"] == "mismatch").all() and df["reason"].str.contains("model_total_steps 500").all()
+    assert (load_sweep(tmp_path, MATRIX, {**RULE, "steps": 500})["status"] == "ok").all()
+    more = load_sweep(tmp_path, MATRIX, {**RULE, "steps": 400})  # mehr Schritte als die Regel sind auch ein anderer Lauf
+    assert (more["status"] == "mismatch").all()
 
 
 def test_extra_directories_in_the_runs_dir_are_ignored(tmp_path):
     _write_all(tmp_path)
     (tmp_path / "irgendein_anderer_lauf").mkdir()
     assert len(load_sweep(tmp_path, MATRIX, RULE)) == 50
+
+
+# ---------- Gültigkeitskette: Training, Tabellen, Version, einheitliche Matrix ----------
+
+def test_a_fully_consistent_matrix_is_all_ok_with_different_git_states(tmp_path):
+    # git_commit und git_dirty werden nur festgehalten, nicht geprüft
+    _write_all(tmp_path, lambda spec: {"git_commit": f"commit{spec.seed}", "git_dirty": spec.seed == 3})
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    assert (df["status"] == "ok").all() and (df["reason"] == "").all()
+
+
+def test_a_run_without_its_model_is_stale(tmp_path):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[4]
+    (tmp_path / spec.run_id / "model.pt").unlink()
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    row = _row(df, spec)
+    assert row["status"] == "stale" and "model.pt" in row["reason"] and math.isnan(row["ret"])
+    assert (df["status"] == "ok").sum() == 49
+
+
+def test_a_run_whose_model_changed_after_the_evaluation_is_stale(tmp_path):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[7]
+    (tmp_path / spec.run_id / "model.pt").write_bytes(b"neu trainiert")
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "stale" and "SHA-256" in row["reason"] and "model.pt" in row["reason"]
+
+
+def test_a_run_without_its_training_summary_is_stale(tmp_path):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[2]
+    (tmp_path / spec.run_id / "summary.json").unlink()
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "stale" and "summary.json" in row["reason"]
+
+
+def test_a_run_whose_training_steps_differ_from_the_evaluation_is_stale(tmp_path):
+    spec = expand_matrix(MATRIX)[9]
+    _write_all(tmp_path, train=lambda s: {"total_steps": 999} if s == spec else {})
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    row = _row(df, spec)
+    assert row["status"] == "stale" and "total_steps" in row["reason"] and "999" in row["reason"]
+    assert (df["status"] == "ok").sum() == 49
+
+
+@pytest.mark.parametrize("prefix", ["episodes", "decisions"])
+def test_a_missing_table_is_corrupt(tmp_path, prefix):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[1]
+    name = TABLES[prefix][0]
+    (tmp_path / spec.run_id / name).unlink()
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "corrupt" and name in row["reason"]
+
+
+@pytest.mark.parametrize("prefix", ["episodes", "decisions"])
+def test_a_truncated_table_is_corrupt(tmp_path, prefix):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[1]
+    name, text = TABLES[prefix]
+    lines = text.encode("utf-8").splitlines(keepends=True)
+    (tmp_path / spec.run_id / name).write_bytes(b"".join(lines[:-1]))  # letzte Zeile fehlt
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "corrupt" and name in row["reason"] and "Datenzeilen" in row["reason"]
+
+
+@pytest.mark.parametrize("prefix", ["episodes", "decisions"])
+def test_an_edited_table_with_the_same_row_count_is_corrupt(tmp_path, prefix):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[1]
+    name, text = TABLES[prefix]
+    edited = text[:-3] + "9" + text[-2:]  # letztes Zeichen des letzten Feldes, CRLF bleibt
+    assert edited != text and edited.count("\n") == text.count("\n")
+    (tmp_path / spec.run_id / name).write_bytes(edited.encode("utf-8"))
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "corrupt" and name in row["reason"] and "SHA-256" in row["reason"]
+
+
+def test_each_model_is_read_once(tmp_path, monkeypatch):
+    _write_all(tmp_path)
+    reads = []
+    real = Path.read_bytes
+
+    def counting(path):
+        reads.append(path.name)
+        return real(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+    assert (load_sweep(tmp_path, MATRIX, RULE)["status"] == "ok").all()
+    assert reads.count("model.pt") == 50
+
+
+def test_an_evaluation_of_another_evaluator_version_is_a_mismatch(tmp_path):
+    spec = expand_matrix(MATRIX)[5]
+    _write_all(tmp_path, lambda s: {"eval_version": 2} if s == spec else {})
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    row = _row(df, spec)
+    assert row["status"] == "mismatch" and "eval_version" in row["reason"]
+    assert (df["status"] == "ok").sum() == 49
+    assert (load_sweep(tmp_path, MATRIX, {**RULE, "eval_version": 2})["status"] == "mismatch").sum() == 49
+
+
+@pytest.mark.parametrize("key,stored,other", [("k", 25, 10), ("goal_scale", 0.75, 0.5),
+                                              ("env_id", "SafetyPointGoal1-v0", "SafetyPointGoal2-v0")])
+def test_k_goal_scale_and_env_id_are_checked_against_a_rule_value_that_is_not_null(tmp_path, key, stored, other):
+    _write_all(tmp_path)
+    assert (load_sweep(tmp_path, MATRIX, {**RULE, key: stored})["status"] == "ok").all()
+    df = load_sweep(tmp_path, MATRIX, {**RULE, key: other})
+    assert (df["status"] == "mismatch").all() and df["reason"].str.contains(key).all()
+
+
+def test_goal_scale_of_the_rule_allows_rounding_noise(tmp_path):
+    _write_all(tmp_path, lambda spec: {"goal_scale": 0.03 * 25})  # 0,7499999999999999
+    assert (load_sweep(tmp_path, MATRIX, {**RULE, "goal_scale": 0.75})["status"] == "ok").all()
+
+
+@pytest.mark.parametrize("key,other", [("config_hash", "0ther0"), ("hiro_config_hash", "0ther1"), ("k", 10),
+                                       ("goal_scale", 0.5), ("env_id", "SafetyPointGoal2-v0"),
+                                       ("model_total_steps", 2000)])
+def test_one_run_with_another_setting_makes_every_ok_run_a_mismatch(tmp_path, key, other):
+    odd = expand_matrix(MATRIX)[17]
+    _write_all(tmp_path, lambda spec: {key: other} if spec == odd else {})
+    df = load_sweep(tmp_path, MATRIX, RULE)  # Regel: k, goal_scale, env_id, steps null, nur Einheitlichkeit
+    assert (df["status"] == "mismatch").all()
+    assert df["reason"].str.contains(key).all() and df["reason"].str.contains(str(other)).all()
+    assert df[["ret", "cost", "satisfaction_rate"]].isna().all().all()
+
+
+def test_uniformity_is_checked_only_among_runs_that_are_otherwise_ok(tmp_path):
+    odd = expand_matrix(MATRIX)[17]
+    # der abweichende Lauf ist schon aus einem anderen Grund nicht gültig: die übrigen bleiben ok
+    _write_all(tmp_path, lambda spec: {"hiro_config_hash": "0ther1", "n_episodes": 50} if spec == odd else {})
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    assert _row(df, odd)["status"] == "mismatch" and "hiro_config_hash" not in _row(df, odd)["reason"]
+    assert (df["status"] == "ok").sum() == 49
 
 
 # ---------- cell_table ----------
@@ -409,6 +584,17 @@ def test_a_run_that_is_not_ok_gives_exit_code_one_even_with_enough_seeds(tmp_pat
     process, out = _run(tmp_path, runs, rule=rule)
     assert process.returncode == 1 and "corrupt" in process.stdout
     assert (pd.read_csv(out / "sweep_runs.csv")["status"] == "corrupt").sum() == 1
+
+
+def test_a_stale_run_is_counted_and_listed_with_exit_code_one(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    spec = expand_matrix(MATRIX)[0]
+    (runs / spec.run_id / "model.pt").write_bytes(b"neu trainiert")
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 1, process.stdout + process.stderr
+    assert "stale 1" in process.stdout and f"{spec.run_id}: stale" in process.stdout
+    assert pd.read_csv(out / "sweep_runs.csv")["status"].value_counts().to_dict() == {"ok": 49, "stale": 1}
 
 
 def test_old_output_files_are_removed_before_a_new_evaluation(tmp_path):

@@ -325,6 +325,23 @@ def test_a_stored_evaluation_without_its_tables_or_with_broken_json_is_recompute
     assert set(_evaluate(run, n_episodes=2)) == SUMMARY_KEYS
 
 
+def test_runs_written_by_the_evaluation_pass_the_validity_chain_of_the_sweep(tmp_path):
+    from chrl.analysis.sweep_tables import load_sweep
+
+    matrix = {"systems": ["hiro_baseline", "chrl"], "cells": [{"budget": BUDGET, "episode_len": EPISODE_LEN}], "seeds": [0]}
+    rule = {"n_episodes": 3, "seed_base": 7, "steps": 1234, "eval_version": eval_run.EVAL_VERSION, "k": K,
+            "goal_scale": None, "env_id": "SafetyPointGoal1-v0"}
+    runs = {system: tmp_path / f"{system}_B25_T10_s0" for system in matrix["systems"]}
+    for system, run in runs.items():
+        _evaluate(_write_run(run, use_budget=system == "chrl"), n_episodes=3, seed_base=7)
+    df = load_sweep(tmp_path, matrix, rule)
+    assert (df["status"] == "ok").all(), df["reason"].tolist()
+    _write_run(runs["chrl"], seed=5)  # neu trainiert: anderes model.pt, die alte Bewertung liegt noch daneben
+    assert load_sweep(tmp_path, matrix, rule)["status"].tolist() == ["ok", "stale"]
+    _evaluate(runs["chrl"], n_episodes=3, seed_base=7)
+    assert (load_sweep(tmp_path, matrix, rule)["status"] == "ok").all()
+
+
 def test_baseline_and_chrl_runs_get_identical_reset_seeds(tmp_path):
     seeds, tables = {}, {}
     for name, use_budget in (("baseline", False), ("chrl", True)):

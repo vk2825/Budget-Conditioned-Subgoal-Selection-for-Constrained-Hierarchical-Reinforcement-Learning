@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -54,25 +55,40 @@ def summary(spec, goal_scale=GOAL_SCALE, **over):
     return {"mean_return": 5.0, "mean_cost": 20.0, "satisfaction_rate": 0.5, "n_episodes": 100, "seed_base": 1_000_000,
             "k": 25, "goal_scale": goal_scale, "use_budget": spec.system == "chrl", "model_total_steps": 1000,
             "model_sha256": "ab", "episode_len": spec.episode_len, "budget": spec.budget, "env_id": "SafetyPointGoal1-v0",
-            **over}
+            "eval_version": 1, "config_hash": "c0ffee", "hiro_config_hash": "beef01", "git_commit": "0123abc",
+            "git_dirty": False, "algo": spec.system, **over}
+
+
+def _fingerprint(path: Path, prefix: str) -> dict:
+    data = path.read_bytes()
+    return {f"{prefix}_rows": len(pd.read_csv(path)), f"{prefix}_sha256": hashlib.sha256(data).hexdigest()}
 
 
 def write_sweep(root: Path, mat=None, drains=None, skip=(), summary_over=None, table_over=None):
-    """Alle Läufe der Matrix. `drains(spec)` ersetzt den Verbrauch je Episode, `skip` sind run_ids ohne Ordner,
+    """Alle Läufe der Matrix als fertige, bewertete Läufe (`model.pt`, `summary.json`, beide Tabellen, `eval_summary.json`
+    mit echten Zeilenzahlen und SHA-256). `drains(spec)` ersetzt den Verbrauch je Episode, `skip` sind run_ids ohne Ordner,
     `summary_over(spec)` und `table_over(spec, table)` verändern Bewertung bzw. Entscheidungstabelle eines Laufs."""
     for spec in expand_matrix(mat or matrix()):
         if spec.run_id in skip:
             continue
         run = root / spec.run_id
         run.mkdir(parents=True, exist_ok=True)
-        (run / "eval_summary.json").write_text(json.dumps(summary(spec, **(summary_over(spec) if summary_over else {}))),
-                                               encoding="utf-8")
+        model = f"Modell {spec.run_id}".encode("utf-8")
+        (run / "model.pt").write_bytes(model)
         n_decisions = spec.episode_len // 25
         table = decisions_table(spec.system, spec.seed, drains(spec) if drains and drains(spec) is not None else DRAINS,
                                 n_decisions, spec.budget)
         if table_over:
             table = table_over(spec, table)
         table.to_csv(run / "eval_decisions.csv", index=False)
+        pd.DataFrame({"episode": [0, 1], "ret": [1.0, 2.0]}).to_csv(run / "eval_episodes.csv", index=False)
+        content = summary(spec, **{"model_sha256": hashlib.sha256(model).hexdigest(),
+                                   **_fingerprint(run / "eval_decisions.csv", "decisions"),
+                                   **_fingerprint(run / "eval_episodes.csv", "episodes"),
+                                   **(summary_over(spec) if summary_over else {})})
+        (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
+        (run / "summary.json").write_text(json.dumps({"total_steps": content["model_total_steps"], "algo": spec.system}),
+                                          encoding="utf-8")
 
 
 def write_rule(path: Path, **over) -> Path:
@@ -258,12 +274,14 @@ def test_allow_incomplete_turns_exit_one_into_zero_but_keeps_the_listing(tmp_pat
     assert (tmp_path / "out" / "rq3_comparison.json").is_file()
 
 
-def test_a_run_without_a_decisions_file_is_an_abort_not_a_silent_drop(tmp_path):
+def test_a_run_without_a_decisions_file_is_corrupt_and_listed_not_a_silent_drop(tmp_path):
     write_sweep(tmp_path / "runs")
     (tmp_path / "runs" / f"chrl_{CELL}_s1" / "eval_decisions.csv").unlink()
     process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out")
-    assert process.returncode == 2 and "Traceback" in process.stderr and f"chrl_{CELL}_s1" in process.stderr
-    assert not (tmp_path / "out").exists() or names(tmp_path / "out") == []
+    assert process.returncode == 1, process.stderr
+    assert f"chrl_{CELL}_s1: corrupt" in process.stdout and "eval_decisions.csv fehlt" in process.stdout
+    result = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))
+    assert [(r["run_id"], r["status"]) for r in result["incomplete_runs"]] == [(f"chrl_{CELL}_s1", "corrupt")]
 
 
 # ---------- Abbruch ----------
@@ -275,8 +293,9 @@ def test_an_inconsistent_goal_scale_in_a_cell_aborts_and_removes_old_outputs(tmp
     (out / "other.txt").write_text("bleibt", encoding="utf-8")
     write_sweep(tmp_path / "runs", summary_over=lambda spec: {"goal_scale": 0.5} if spec.run_id == f"chrl_{CELL}_s2" else {})
     process = run_script(tmp_path, tmp_path / "runs", out)
+    # load_sweep macht alle Läufe zu mismatch (goal_scale nicht einheitlich), kein gültiger Lauf bleibt: Abbruch
     assert process.returncode == 2
-    assert "Traceback" in process.stderr and "goal_scale" in process.stderr
+    assert "Traceback" in process.stderr and "goal_scale nicht einheitlich" in process.stdout
     assert names(out) == ["other.txt"]
 
 

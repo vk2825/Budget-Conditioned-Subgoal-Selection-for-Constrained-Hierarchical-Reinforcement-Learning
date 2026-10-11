@@ -193,6 +193,8 @@ def analyze(args: argparse.Namespace) -> int:
     valid = runs[runs["status"] == "ok"]
     incomplete = runs[runs["status"] != "ok"]
     if valid.empty:
+        for _, run in incomplete.iterrows():  # vor dem Abbruch zeigen, warum kein Lauf gültig ist
+            print(f"  {run['run_id']}: {run['status']} ({run['reason']})")
         raise FileNotFoundError(f"{args.runs_dir} enthält keinen gültigen Lauf der Matrix {args.matrix}")
 
     decisions, trend_rows = {}, []

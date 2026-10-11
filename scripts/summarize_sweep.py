@@ -31,7 +31,7 @@ def _format(row: pd.Series) -> str:
 
 def _print_summary(runs: pd.DataFrame, cells: pd.DataFrame, paired: pd.DataFrame, rule: dict) -> None:
     counts = runs["status"].value_counts()
-    print("Läufe:", ", ".join(f"{status} {counts.get(status, 0)}" for status in ("ok", "missing", "corrupt", "mismatch")),
+    print("Läufe:", ", ".join(f"{status} {counts.get(status, 0)}" for status in ("ok", "missing", "corrupt", "stale", "mismatch")),
           f"(erwartet {len(runs)})")
     for _, run in runs[runs["status"] != "ok"].iterrows():
         print(f"  {run['run_id']}: {run['status']} ({run['reason']})")
