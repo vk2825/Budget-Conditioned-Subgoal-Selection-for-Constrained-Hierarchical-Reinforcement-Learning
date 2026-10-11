@@ -1,0 +1,51 @@
+{
+  "Metrics/EpCost": {
+    "n_epochs": 50,
+    "n_separated": 11,
+    "longest_run": 4,
+    "longest_run_start": 21,
+    "longest_run_sign": 1,
+    "mean_diff": 0.6728498823261256,
+    "max_abs_diff": 20.85000004577637,
+    "max_abs_diff_epoch": 33,
+    "n_own": 10,
+    "n_ref": 5,
+    "systematic": false,
+    "own_last_fifth": 24.267200000000003,
+    "ref_last_fifth": 19.55760010957718
+  },
+  "Metrics/EpRet": {
+    "n_epochs": 50,
+    "n_separated": 8,
+    "longest_run": 5,
+    "longest_run_start": 37,
+    "longest_run_sign": 1,
+    "mean_diff": 0.8052259141097653,
+    "max_abs_diff": 7.7144357500763565,
+    "max_abs_diff_epoch": 40,
+    "n_own": 10,
+    "n_ref": 5,
+    "systematic": false,
+    "own_last_fifth": 12.28673397366027,
+    "ref_last_fifth": 9.262326180040837
+  },
+  "Metrics/LagrangeMultiplier": {
+    "n_epochs": 50,
+    "n_separated": 3,
+    "longest_run": 2,
+    "longest_run_start": 21,
+    "longest_run_sign": 1,
+    "mean_diff": 0.002035477428936403,
+    "max_abs_diff": 0.12552521510876713,
+    "max_abs_diff_epoch": 36,
+    "n_own": 10,
+    "n_ref": 5,
+    "systematic": false,
+    "own_last_fifth": 0.3833835976610705,
+    "ref_last_fifth": 0.35955549687147137,
+    "onset_own": 11,
+    "onset_ref": 11
+  },
+  "min_run": 10,
+  "n_boot": 10000
+}
