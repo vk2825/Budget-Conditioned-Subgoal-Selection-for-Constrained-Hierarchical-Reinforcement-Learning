@@ -108,8 +108,8 @@ def _only(table, **conditions):
 def test_committed_rule_has_the_registered_values():
     assert RULE == {
         "metrics": ["ret", "cost", "satisfaction_rate"], "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0,
-        "min_seeds": 5, "n_episodes": 100, "seed_base": 1_000_000, "steps": None, "eval_version": 1, "k": None,
-        "goal_scale": None, "env_id": None,
+        "min_seeds": 5, "effect_interval": "t", "n_episodes": 100, "seed_base": 1_000_000, "steps": None,
+        "eval_version": 1, "k": None, "goal_scale": None, "env_id": None,
         "rq1_cell": {"budget": 25, "episode_len": 1000},
         "rq2_budget_cells": [{"budget": 10, "episode_len": 1000}, {"budget": 25, "episode_len": 1000},
                              {"budget": 50, "episode_len": 1000}],
@@ -415,8 +415,8 @@ def test_corrupt_or_mismatching_runs_do_not_count():
 def test_cell_table_has_one_row_per_cell_system_and_metric_in_the_registered_columns():
     rows = [r for cell in [(10, 1000), (25, 1000)] for r in _cell_rows([1, 2, 3, 4, 5], [2, 3, 4, 5, 6], cell=cell)]
     table = cell_table(_frame(rows), RULE)
-    assert list(table.columns) == ["system", "budget", "episode_len", "metric", "mean", "ci_low", "ci_high", "n_seeds",
-                                   "n_expected", "incomplete"]
+    assert list(table.columns) == ["system", "budget", "episode_len", "metric", "mean", "ci_low", "ci_high", "ci_t_low",
+                                   "ci_t_high", "n_seeds", "n_expected", "incomplete"]
     assert len(table) == 2 * 2 * 3 and set(table["metric"]) == set(RULE["metrics"])
     assert _only(table, system="chrl", budget=10.0, metric="cost")["mean"] == pytest.approx(8.0)  # cost = 2 * ret
 
@@ -477,12 +477,19 @@ def test_paired_difference_uses_only_seeds_present_in_both_systems():
     diff = _only(paired_difference(_frame(rows), "ret", RULE), budget=25.0, episode_len=1000)
     assert diff["n_pairs"] == 3 and bool(diff["incomplete"])
     assert diff["mean_diff"] == pytest.approx((1 + 3 + 4) / 3)  # (21-20, 33-30, 44-40)
+    # Mittel über genau die gepaarten Seeds: ihre Differenz ist mean_diff (die Zellmittel nutzen alle gültigen Seeds)
+    assert diff["mean_paired_baseline"] == pytest.approx(30.0) and diff["mean_paired_chrl"] == pytest.approx(98 / 3)
+    assert diff["mean_paired_chrl"] - diff["mean_paired_baseline"] == pytest.approx(diff["mean_diff"])
+    cells = cell_table(_frame(rows), RULE)
+    assert _only(cells, system="hiro_baseline", metric="ret")["mean"] == pytest.approx(25.0)  # Seeds 0..3
+    assert _only(cells, system="chrl", metric="ret")["mean"] == pytest.approx((21 + 33 + 44 + 55) / 4)  # Seeds 1..4
 
 
 def test_paired_difference_columns_and_metric_column():
     table = paired_difference(_frame(_cell_rows([1, 2, 3, 4, 5], [2, 3, 4, 5, 7])), "cost", RULE)
-    assert list(table.columns) == ["budget", "episode_len", "metric", "mean_diff", "ci_low", "ci_high", "d_z", "hedges_g",
-                                   "n_pairs", "incomplete"]
+    assert list(table.columns) == ["budget", "episode_len", "metric", "mean_paired_baseline", "mean_paired_chrl",
+                                   "mean_diff", "ci_low", "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs",
+                                   "incomplete", "effect", "direction"]
     assert table["metric"].tolist() == ["cost"] and table["mean_diff"].iloc[0] == pytest.approx(2 * 1.2)
 
 
@@ -545,6 +552,95 @@ def test_each_cell_is_paired_on_its_own():
     assert _only(table, budget=50.0)["mean_diff"] == pytest.approx(4.0)
 
 
+# ---------- t-Intervall, Effekturteil, Hedges g (R29, R33) ----------
+
+T_975_4 = 2.7764451051977987  # t(0,975; 4) aus der Tabelle, nicht aus scipy
+HALF_1_TO_5 = T_975_4 * math.sqrt(2.5) / math.sqrt(5)  # Werte 1..5: Streuung sqrt(2,5), Standardfehler sqrt(2,5) / sqrt(5)
+# Bootstrap-Intervall schließt die Null aus, das t-Intervall nicht (beides im Test selbst nachgerechnet)
+SPLIT = [-0.5, 0.5, 1.5, 2.5, 3.5]
+
+
+def test_t_interval_has_the_hand_computed_value_and_nan_below_two_values():
+    from chrl.analysis.sweep_tables import t_interval
+
+    low, high = t_interval([1.0, 2.0, 3.0, 4.0, 5.0], 0.05)
+    assert HALF_1_TO_5 == pytest.approx(1.9632431614775605)
+    assert (low, high) == pytest.approx((3.0 - HALF_1_TO_5, 3.0 + HALF_1_TO_5), rel=1e-12)
+    assert t_interval([2.0, 4.0], 0.10) == pytest.approx((3.0 - 6.313751514675 * 1.0, 3.0 + 6.313751514675))  # t(0,95; 1)
+    assert all(math.isnan(v) for v in t_interval([7.0], 0.05)) and all(math.isnan(v) for v in t_interval([], 0.05))
+
+
+def test_cell_table_reports_the_t_interval_next_to_the_bootstrap_interval():
+    statuses = ["ok", "missing", "missing", "missing", "missing"]
+    table = cell_table(_frame(_cell_rows([1, 2, 3, 4, 5], [9, 2, 3, 4, 5], statuses_chrl=statuses)), RULE)
+    base = _only(table, system="hiro_baseline", metric="ret")
+    assert (base["ci_t_low"], base["ci_t_high"]) == pytest.approx((3.0 - HALF_1_TO_5, 3.0 + HALF_1_TO_5), rel=1e-12)
+    assert (base["ci_low"], base["ci_high"]) == pytest.approx((1.8, 4.2))  # Bootstrap bleibt daneben, enger bei n = 5
+    one = _only(table, system="chrl", metric="ret")
+    assert one["n_seeds"] == 1 and math.isnan(one["ci_t_low"]) and math.isnan(one["ci_t_high"])
+
+
+def test_paired_difference_reports_the_t_interval_of_the_differences():
+    row = _only(paired_difference(_frame(_cell_rows([0.0] * 5, [1, 2, 3, 4, 5])), "ret", RULE), budget=25.0,
+                episode_len=1000)
+    assert (row["ci_t_low"], row["ci_t_high"]) == pytest.approx((3.0 - HALF_1_TO_5, 3.0 + HALF_1_TO_5), rel=1e-12)
+    assert bool(row["effect"]) is True and row["direction"] == 1
+    statuses = ["ok", "missing", "missing", "missing", "missing"]
+    one = _only(paired_difference(_frame(_cell_rows([0.0] * 5, [1, 2, 3, 4, 5], statuses_base=statuses)), "ret", RULE),
+                budget=25.0, episode_len=1000)
+    assert math.isnan(one["ci_t_low"]) and math.isnan(one["ci_t_high"]) and bool(one["effect"]) is False
+
+
+def test_the_effect_follows_the_interval_named_by_the_rule():
+    from chrl.analysis.metrics import bootstrap_ci
+
+    boot_low, boot_high = bootstrap_ci(SPLIT, RULE["n_boot"], RULE["alpha"], RULE["bootstrap_seed"])
+    t_low = np.mean(SPLIT) - T_975_4 * np.std(SPLIT, ddof=1) / math.sqrt(5)
+    assert boot_low > 0 and t_low < 0  # Voraussetzung des Tests: die beiden Intervalle urteilen verschieden
+    frame = _frame(_cell_rows([0.0] * 5, SPLIT))
+    by_t = _only(paired_difference(frame, "ret", {**RULE, "effect_interval": "t"}), budget=25.0)
+    by_boot = _only(paired_difference(frame, "ret", {**RULE, "effect_interval": "bootstrap"}), budget=25.0)
+    assert bool(by_t["effect"]) is False and bool(by_boot["effect"]) is True
+    assert by_t["ci_low"] == pytest.approx(boot_low) and by_t["ci_t_low"] == pytest.approx(t_low)  # beide stehen da
+    assert by_t["direction"] == by_boot["direction"] == 1
+    for bad in ("T", "percentile", None):
+        with pytest.raises(ValueError, match="effect_interval"):
+            paired_difference(frame, "ret", {**RULE, "effect_interval": bad})
+
+
+def test_an_incomplete_cell_never_has_an_effect_but_keeps_its_numbers():
+    statuses = ["ok"] * 4 + ["missing"]
+    frame = _frame(_cell_rows([0.0] * 5, [1, 2, 3, 4, 5], statuses_base=statuses))  # 4 Paare, Differenzen 1..4
+    strict = _only(paired_difference(frame, "ret", RULE), budget=25.0)  # min_seeds 5
+    assert bool(strict["incomplete"]) is True and bool(strict["effect"]) is False
+    assert strict["ci_t_low"] > 0 and strict["mean_diff"] == pytest.approx(2.5) and strict["direction"] == 1
+    lenient = _only(paired_difference(frame, "ret", {**RULE, "min_seeds": 4}), budget=25.0)
+    assert bool(lenient["incomplete"]) is False and bool(lenient["effect"]) is True
+
+
+def test_direction_is_the_sign_of_the_mean_difference_and_zero_without_pairs():
+    worse = _only(paired_difference(_frame(_cell_rows([5.0] * 5, [1, 2, 3, 4, 5])), "ret", RULE), budget=25.0)
+    assert worse["direction"] == -1 and bool(worse["effect"]) is True
+    same = _only(paired_difference(_frame(_cell_rows([1, 2, 3], [1, 2, 3])), "ret", {**RULE, "min_seeds": 3}), budget=25.0)
+    assert same["direction"] == 0 and bool(same["effect"]) is False
+    none = _only(paired_difference(_frame(_cell_rows([1] * 5, [2] * 5, statuses_base=["missing"] * 5)), "ret", RULE),
+                 budget=25.0)
+    assert none["direction"] == 0 and bool(none["effect"]) is False and math.isnan(none["mean_paired_baseline"])
+
+
+def test_hedges_g_needs_three_pairs_while_d_z_needs_two():
+    d_z, hedges_g = effect_sizes(np.array([1.0, 3.0]))
+    assert d_z == pytest.approx(2.0 / math.sqrt(2.0)) and math.isnan(hedges_g)  # J wäre bei n = 2 genau 0
+    zero_two = effect_sizes(np.array([0.0, 0.0]))
+    assert zero_two[0] == 0.0 and math.isnan(zero_two[1])
+    d_z3, g3 = effect_sizes(np.array([1.0, 2.0, 4.0]))
+    assert g3 == pytest.approx(d_z3 * (1 - 3 / (4 * 2 - 1)))  # n = 3: J = 4/7
+    statuses = ["ok", "ok", "missing", "missing", "missing"]
+    two = _only(paired_difference(_frame(_cell_rows([0, 0, 0, 0, 0], [1, 3, 0, 0, 0], statuses_base=statuses)), "ret", RULE),
+                budget=25.0)
+    assert two["n_pairs"] == 2 and two["d_z"] == pytest.approx(math.sqrt(2.0)) and math.isnan(two["hedges_g"])
+
+
 # ---------- Kommandozeile ----------
 
 def _run(tmp_path, runs_dir, *extra, rule=None, matrix=None):
@@ -571,6 +667,21 @@ def test_a_complete_sweep_exits_zero_and_writes_the_three_tables(tmp_path):
     assert len(cells_csv) == 2 * 5 * 3 and set(cells_csv["metric"]) == set(RULE["metrics"])
     assert len(paired_csv) == 5 * 3 and (paired_csv.loc[paired_csv["metric"] == "ret", "mean_diff"] == 2.0).all()
     assert "Zelle" in process.stdout or "RQ1" in process.stdout
+    assert "g = n/a" in process.stdout  # konstante Differenz 2,0: keine Effektgröße
+
+
+def test_the_summary_prints_the_t_interval_hedges_g_and_the_effect_of_the_rq1_cell(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs, lambda spec: {"ret": 8.0 + (spec.seed + 1 if spec.system == "chrl" else 0)})  # Differenzen 1..5
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    line = next(line for line in process.stdout.splitlines() if line.strip().startswith("ret:"))
+    d_z = 3.0 / math.sqrt(2.5)
+    assert f"g = {0.8 * d_z:.2f}" in line and "g = n/a" not in line
+    assert f"t [{3.0 - HALF_1_TO_5:+.2f}, {3.0 + HALF_1_TO_5:+.2f}]" in line and "Effekt: ja" in line
+    paired = pd.read_csv(out / "sweep_paired.csv")
+    rq1 = paired[(paired["budget"] == 25.0) & (paired["episode_len"] == 1000) & (paired["metric"] == "ret")].iloc[0]
+    assert bool(rq1["effect"]) is True and rq1["direction"] == 1 and rq1["ci_t_low"] == pytest.approx(3.0 - HALF_1_TO_5)
 
 
 def test_missing_runs_give_exit_code_one_unless_allowed_and_nan_is_an_empty_field(tmp_path):

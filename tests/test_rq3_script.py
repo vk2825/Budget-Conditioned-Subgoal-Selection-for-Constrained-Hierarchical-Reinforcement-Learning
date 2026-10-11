@@ -175,6 +175,19 @@ def test_the_primary_block_is_the_rule_cell_metric_and_range(ok_run):
     primary = result["primary"]
     assert (primary["metric"], primary["range"], primary["cell"]) == ("clear_goal", "all", CELL)
     assert primary["result"] == result["comparison"]["clear_goal"]["all"][CELL]
+    assert primary["verdict"] == primary["result"]["verdict"] == "Effekt in erwarteter Richtung"
+    assert primary["effect_interval"] == "t"
+
+
+def test_stdout_shows_the_verdict_and_both_intervals_next_to_the_primary_result(ok_run):
+    process, out = ok_run
+    result = json.loads((out / "rq3_comparison.json").read_text(encoding="utf-8"))["primary"]["result"]
+    lines = process.stdout.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("RQ3 primär"))
+    block = "\n".join(lines[start:start + 6])
+    assert "Urteil (t-Intervall): Effekt in erwarteter Richtung" in block
+    assert f"t [{result['ci_t_low']:+.3f}, {result['ci_t_high']:+.3f}]" in block
+    assert f"Bootstrap [{result['ci_low']:+.3f}, {result['ci_high']:+.3f}]" in block
 
 
 def test_the_primary_block_follows_another_primary_choice_of_the_rule(tmp_path):
@@ -264,6 +277,22 @@ def test_a_run_that_is_not_ok_makes_the_result_incomplete_with_exit_one(tmp_path
     trends = pd.read_csv(tmp_path / "out" / "rq3_trends.csv")
     assert bad not in set(trends["run_id"]) and len(trends) == 9 * 6
     assert result["primary"]["result"]["n_pairs"] == 4 and result["primary"]["result"]["incomplete"] is True
+    # die vier Paare zeigen dieselbe klare Differenz wie vollständig, das Urteil bleibt trotzdem aus
+    assert result["primary"]["result"]["ci_t_high"] < 0
+    assert result["primary"]["result"]["effect"] is False and result["primary"]["result"]["meets_expected_direction"] is False
+    assert result["primary"]["verdict"] == result["primary"]["result"]["verdict"] == "unvollständig"
+    assert "Urteil (t-Intervall): unvollständig" in process.stdout
+
+
+def test_a_main_cell_without_valid_runs_has_the_verdict_unvollstaendig(tmp_path):
+    mat = matrix(((25, 1000), (10, 500)))
+    skip = {spec.run_id for spec in expand_matrix(mat) if spec.budget == 25}
+    write_sweep(tmp_path / "runs", mat=mat, skip=skip)
+    process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out", mat=mat)
+    assert process.returncode == 1, process.stderr
+    primary = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))["primary"]
+    assert primary["result"] is None and primary["verdict"] == "unvollständig"
+    assert "Urteil (t-Intervall): unvollständig" in process.stdout
 
 
 def test_allow_incomplete_turns_exit_one_into_zero_but_keeps_the_listing(tmp_path):

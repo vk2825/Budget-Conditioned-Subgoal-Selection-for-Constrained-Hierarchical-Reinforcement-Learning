@@ -1,9 +1,9 @@
 """Sweep-Ergebnisse zu Tabellen für RQ1 und RQ2 zusammenfassen (Regel: configs/sweep_analysis.yaml).
 
 Liest `eval_summary.json` aller Läufe der Matrix aus `--runs-dir` und schreibt nach `--out-dir`: `sweep_runs.csv`
-(Status und Kennzahlen je Lauf), `sweep_cells.csv` (je Zelle und System Mittel mit Bootstrap-Intervall) und
-`sweep_paired.csv` (je Zelle Differenz CHRL minus Baseline mit Effektgröße). Nicht vorhandene Werte (NaN) stehen als
-leeres CSV-Feld.
+(Status und Kennzahlen je Lauf), `sweep_cells.csv` (je Zelle und System Mittel mit Bootstrap- und t-Intervall) und
+`sweep_paired.csv` (je Zelle Differenz CHRL minus Baseline mit beiden Intervallen, Effektgröße und Effekturteil nach
+`effect_interval` der Regel). Nicht vorhandene Werte (NaN) stehen als leeres CSV-Feld.
 
 Exit-Code 0: vollständig (alle Läufe gültig, keine unvollständige Zelle; mit `--allow-incomplete` auch sonst).
 Exit-Code 1: unvollständig oder teilweise fehlgeschlagen (Läufe nicht gültig oder Zellen mit zu wenigen Seeds).
@@ -51,8 +51,13 @@ def _print_summary(runs: pd.DataFrame, cells: pd.DataFrame, paired: pd.DataFrame
         parts = [f"{system} {_format(cells[select(cells) & (cells['system'] == system) & (cells['metric'] == metric)].iloc[0])}"
                  for system in ("hiro_baseline", "chrl")]
         diff = paired[select(paired) & (paired["metric"] == metric)].iloc[0]
-        effect = "Effektgröße nicht berechenbar" if pd.isna(diff["hedges_g"]) else f"g={diff['hedges_g']:.2f}"
-        change = "keine Paare" if diff["n_pairs"] == 0 else f"CHRL minus Baseline {diff['mean_diff']:+.2f}, {effect}"
+        size = "g = n/a" if pd.isna(diff["hedges_g"]) else f"g = {diff['hedges_g']:.2f}"
+        intervals = "".join(f", {name} [{diff[low]:+.2f}, {diff[high]:+.2f}]"
+                            for name, low, high in (("t", "ci_t_low", "ci_t_high"), ("Bootstrap", "ci_low", "ci_high"))
+                            if not pd.isna(diff[low]))
+        verdict = f"Effekt: {'ja' if diff['effect'] else 'nein'} ({rule['effect_interval']}-Intervall)"
+        change = ("keine Paare" if diff["n_pairs"] == 0
+                  else f"CHRL minus Baseline {diff['mean_diff']:+.2f}{intervals}, {size}, {verdict}")
         print(f"  {metric}: {parts[0]} | {parts[1]} | {change} ({diff['n_pairs']} Paare)")
 
 

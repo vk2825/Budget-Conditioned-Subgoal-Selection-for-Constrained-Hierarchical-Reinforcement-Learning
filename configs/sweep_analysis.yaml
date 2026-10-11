@@ -4,7 +4,11 @@ metrics: [ret, cost, satisfaction_rate]   # ret = mean_return, cost = mean_cost 
 alpha: 0.05                   # Bootstrap-Intervall 95 %
 n_boot: 10000
 bootstrap_seed: 0             # macht die Intervalle reproduzierbar
-min_seeds: 5                  # weniger gültige Seeds (Paare) in einer Zelle: Zelle gilt als unvollständig
+min_seeds: 5                  # weniger gültige Seeds (Paare) in einer Zelle: Zelle gilt als unvollständig (dann nie ein Effekt)
+# Intervall für das Effekturteil der gepaarten Differenz (t | bootstrap). Das Perzentil-Bootstrap-Intervall eines Mittels
+# deckt bei n = 5 den wahren Wert nur in 0,82 der Fälle (gemessen, 600 Wiederholungen, normalverteilte Daten; t-Intervall
+# 0,93), deshalb urteilt das t-Intervall. Berichtet werden beide Intervalle.
+effect_interval: t
 
 # Eine Bewertung zählt nur, wenn sie zu diesen Angaben passt (sonst Status mismatch):
 n_episodes: 100

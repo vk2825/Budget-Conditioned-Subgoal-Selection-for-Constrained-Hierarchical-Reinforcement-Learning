@@ -45,11 +45,12 @@ def test_committed_rule_has_the_registered_values():
                          "nonnegative": {"min_b_frac": 0.0, "max_b_frac": None},
                          "informative": {"min_b_frac": None, "max_b_frac": 1.0}},
         "min_informative": 30, "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0, "min_seeds": 5,
-        "expected_direction_of_difference": "negative", "hypothesis_confirmed": False,
+        "effect_interval": "t", "expected_direction_of_difference": "negative", "hypothesis_confirmed": False,
         "primary_metric": "clear_goal", "primary_range": "all", "main_cell": {"budget": 25, "episode_len": 1000},
     }
     assert RULE["hypothesis_confirmed"] is False  # bleibt false, bis die Erwartung bestätigt ist
     assert RULE["primary_metric"] in RULE["metrics"] and RULE["primary_range"] in RULE["trend_ranges"]
+
 
 
 # ---------- bin_by_budget ----------
@@ -463,6 +464,13 @@ def test_paired_comparison_needs_seeds_in_both_systems():
     assert result["mean_diff"] == pytest.approx(np.mean(expected))
     assert (result["n_baseline"], result["n_chrl"]) == (5, 5)
     assert result["chrl_mean"] == pytest.approx(3.0)  # die Gruppenmittel nutzen alle Seeds des Systems
+    # ... die gepaarten Mittel nur die Seeds 2, 3, 4; ihre Differenz ist mean_diff
+    assert result["mean_paired_baseline"] == pytest.approx(np.mean(BASE[2:])) and result["mean_paired_chrl"] == pytest.approx(2.0)
+    assert result["mean_paired_chrl"] - result["mean_paired_baseline"] == pytest.approx(result["mean_diff"])
+    assert result["chrl_mean"] - result["baseline_mean"] != pytest.approx(result["mean_diff"])
+    # deutlicher Abstand, aber nur 3 von 5 Paaren: kein Effekturteil
+    assert result["effect"] is False and result["meets_expected_direction"] is False
+    assert result["verdict"] == "unvollständig" and result["direction"] == 1
 
 
 def test_nan_trends_are_dropped_from_groups_and_pairs():
@@ -496,6 +504,82 @@ def test_incomplete_follows_min_seeds_and_one_pair_has_no_interval():
     assert one["n_pairs"] == 1 and one["mean_diff"] == pytest.approx(0.5)
     assert all(math.isnan(one[k]) for k in ("ci_low", "ci_high", "d_z", "hedges_g"))
     assert one["effect"] is False and one["direction"] == 1
+
+
+T_975_4 = 2.7764451051977987  # t(0,975; 4) aus der Tabelle, nicht aus scipy
+SPLIT = [-0.5, 0.5, 1.5, 2.5, 3.5]  # Bootstrap-Intervall schließt die Null aus, das t-Intervall nicht (im Test nachgerechnet)
+
+
+def _t_half(values):
+    return T_975_4 * np.std(values, ddof=1) / math.sqrt(len(values))
+
+
+def test_the_comparison_reports_t_intervals_for_both_means_and_the_difference():
+    chrl = [b + d for b, d in zip(BASE, [1.0, 2.0, 3.0, 4.0, 5.0])]
+    result = compare_systems(_trends(BASE, chrl), RULE)["B25_T1000"]
+    half = T_975_4 * math.sqrt(2.5) / math.sqrt(5)  # Differenzen 1..5
+    assert half == pytest.approx(1.9632431614775605)
+    assert (result["ci_t_low"], result["ci_t_high"]) == pytest.approx((3.0 - half, 3.0 + half), rel=1e-9)
+    base_half = T_975_4 * math.sqrt(0.025 / 4) / math.sqrt(5)  # Streuung von BASE: Quadratsumme 0,025, n - 1 = 4
+    assert (result["baseline_ci_t_low"], result["baseline_ci_t_high"]) == pytest.approx((-base_half, base_half), abs=1e-12)
+    chrl_mean = np.mean(chrl)
+    assert (result["chrl_ci_t_low"], result["chrl_ci_t_high"]) == pytest.approx(
+        (chrl_mean - _t_half(chrl), chrl_mean + _t_half(chrl)), rel=1e-9)
+    low, high = bootstrap_ci([1.0, 2.0, 3.0, 4.0, 5.0], RULE["n_boot"], RULE["alpha"], RULE["bootstrap_seed"])
+    assert (result["ci_low"], result["ci_high"]) == pytest.approx((low, high), abs=1e-9)  # Bootstrap bleibt daneben
+
+
+def test_t_intervals_are_nan_below_two_values():
+    one = compare_systems(_trends(BASE[:1], [0.5]), RULE)["B25_T1000"]
+    for key in ("ci_t_low", "ci_t_high", "baseline_ci_t_low", "baseline_ci_t_high", "chrl_ci_t_low", "chrl_ci_t_high"):
+        assert math.isnan(one[key]), key
+    solo = compare_systems(_trends(BASE, [], chrl_seeds=[]), RULE)["B25_T1000"]
+    assert math.isnan(solo["chrl_ci_t_low"]) and not math.isnan(solo["baseline_ci_t_low"])
+    assert math.isnan(solo["mean_paired_baseline"]) and math.isnan(solo["mean_paired_chrl"])
+
+
+def test_the_effect_of_the_comparison_follows_the_interval_named_by_the_rule():
+    boot_low, _ = bootstrap_ci(SPLIT, RULE["n_boot"], RULE["alpha"], RULE["bootstrap_seed"])
+    t_low = np.mean(SPLIT) - _t_half(SPLIT)
+    assert boot_low > 0 and t_low < 0  # Voraussetzung: die beiden Intervalle urteilen verschieden
+    trends = _trends(BASE, [b + d for b, d in zip(BASE, SPLIT)])
+    rule = _rule(expected_direction_of_difference="positive")
+    by_t = compare_systems(trends, {**rule, "effect_interval": "t"})["B25_T1000"]
+    by_boot = compare_systems(trends, {**rule, "effect_interval": "bootstrap"})["B25_T1000"]
+    assert by_t["ci_t_low"] == pytest.approx(t_low) and by_t["ci_low"] == pytest.approx(boot_low, abs=1e-9)
+    assert by_t["effect"] is False and by_t["meets_expected_direction"] is False and by_t["verdict"] == "kein Effekt"
+    assert by_boot["effect"] is True and by_boot["meets_expected_direction"] is True
+    assert by_boot["verdict"] == "Effekt in erwarteter Richtung"
+    for bad in ("T", "percentile", None):
+        with pytest.raises(ValueError, match="effect_interval"):
+            compare_systems(trends, {**rule, "effect_interval": bad})
+
+
+def test_an_incomplete_comparison_has_no_positive_verdict_but_keeps_its_numbers():
+    # 4 Paare mit klarem Abstand (Differenzen -1..-4): t-Intervall schließt die Null aus
+    trends = _trends(BASE[:4], [b - d for b, d in zip(BASE[:4], [1.0, 2.0, 3.0, 4.0])])
+    strict = compare_systems(trends, RULE)["B25_T1000"]  # min_seeds 5
+    assert strict["incomplete"] is True and strict["ci_t_high"] < 0 and strict["mean_diff"] == pytest.approx(-2.5)
+    assert strict["effect"] is False and strict["meets_expected_direction"] is False
+    assert strict["verdict"] == "unvollständig" and strict["direction"] == -1
+    lenient = compare_systems(trends, _rule(min_seeds=4))["B25_T1000"]
+    assert lenient["incomplete"] is False and lenient["effect"] is True and lenient["meets_expected_direction"] is True
+    assert lenient["verdict"] == "Effekt in erwarteter Richtung"
+
+
+def test_the_verdict_names_exactly_one_of_four_outcomes():
+    lower = _trends(BASE, [b - s for b, s in zip(BASE, SHIFT)])
+    cell = "B25_T1000"
+    assert compare_systems(lower, _rule(expected_direction_of_difference="negative"))[cell]["verdict"] == (
+        "Effekt in erwarteter Richtung")
+    assert compare_systems(lower, _rule(expected_direction_of_difference="positive"))[cell]["verdict"] == (
+        "Effekt entgegen der Erwartung")
+    no_effect = _trends(BASE, [b + d for b, d in zip(BASE, [-0.1, 0.1, -0.2, 0.25, 0.0])])
+    assert compare_systems(no_effect, RULE)[cell]["verdict"] == "kein Effekt"
+    assert compare_systems(_trends(BASE, [], chrl_seeds=[]), RULE)[cell]["verdict"] == "unvollständig"
+    # hypothesis_confirmed bleibt davon getrennt
+    confirmed = compare_systems(lower, _rule(hypothesis_confirmed=True))[cell]
+    assert confirmed["hypothesis_confirmed"] is True and confirmed["verdict"] == "Effekt in erwarteter Richtung"
 
 
 def test_cells_are_independent_and_input_errors_are_loud():

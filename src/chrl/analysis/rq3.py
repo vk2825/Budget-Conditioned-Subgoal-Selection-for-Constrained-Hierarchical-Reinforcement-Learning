@@ -6,7 +6,8 @@ abhängig, deshalb wird zuerst je Lauf gemittelt und nur über Läufe gestreut (
 
 `bin_by_budget` gibt Mittel und Intervall je Behälter von `b_frac`, `within_run_trend` die Rangkorrelation innerhalb von
 Zeitabschnitten eines Laufs (damit der Zeitverlauf kein Effekt wird), `compare_systems` die seed-gepaarte Differenz CHRL minus
-Baseline und `goal_density` die 2D-Verteilung der Subziele im Agentenkoordinatensystem je Behälter.
+Baseline (Urteil auf dem Intervall nach `effect_interval` der Regel, Bootstrap- und t-Intervall stehen beide da) und
+`goal_density` die 2D-Verteilung der Subziele im Agentenkoordinatensystem je Behälter.
 """
 import math
 from collections.abc import Sequence
@@ -16,11 +17,15 @@ import pandas as pd
 from scipy.stats import spearmanr
 
 from chrl.analysis.metrics import bootstrap_ci
-from chrl.analysis.sweep_tables import BASELINE, CHRL, effect_sizes
+from chrl.analysis.sweep_tables import BASELINE, CHRL, effect_interval, effect_of, effect_sizes, t_interval
 
 BASE_METRICS = ("clear_goal", "clear_agent")
 METRICS = (*BASE_METRICS, "clear_delta")  # clear_delta = clear_goal - clear_agent
 _SIGN = {"negative": -1, "positive": 1}
+# Urteil von compare_systems, genau einer dieser Werte
+INCOMPLETE, NO_EFFECT, EXPECTED, OPPOSITE = ("unvollständig", "kein Effekt", "Effekt in erwarteter Richtung",
+                                             "Effekt entgegen der Erwartung")
+VERDICTS = (INCOMPLETE, NO_EFFECT, EXPECTED, OPPOSITE)
 
 
 # ---------- Hilfen ----------
@@ -195,13 +200,22 @@ def trend_support(decisions: pd.DataFrame, time_bins: int | None = None, metric:
 
 # ---------- Vergleich der Systeme ----------
 
-def _mean_ci(values: np.ndarray, rule: dict) -> tuple[float, float, float]:
+def _mean_ci(values: np.ndarray, rule: dict) -> tuple[float, float, float, float, float]:
+    """(Mittel, Bootstrap-Intervall, t-Intervall); ohne Werte alles NaN, mit einem Wert beide Intervalle NaN."""
     if len(values) == 0:
-        return math.nan, math.nan, math.nan
+        return math.nan, math.nan, math.nan, math.nan, math.nan
     ci_low = ci_high = math.nan
     if len(values) >= 2:
         ci_low, ci_high = bootstrap_ci(values, rule["n_boot"], rule["alpha"], rule["bootstrap_seed"])
-    return float(values.mean()), ci_low, ci_high
+    return (float(values.mean()), ci_low, ci_high, *t_interval(values, rule["alpha"]))
+
+
+def _verdict(incomplete: bool, effect: bool, direction: int, expected: int) -> str:
+    if incomplete:
+        return INCOMPLETE
+    if not effect:
+        return NO_EFFECT
+    return EXPECTED if direction == expected else OPPOSITE
 
 
 def compare_systems(trends: pd.DataFrame, rule: dict) -> dict:
@@ -209,16 +223,22 @@ def compare_systems(trends: pd.DataFrame, rule: dict) -> dict:
 
     `trends` hat die Spalten `system` (`hiro_baseline` oder `chrl`), `seed`, `cell` und `trend` (ein Wert je Lauf). Läufe mit
     nicht endlichem Trend fallen aus Gruppen und Paaren. Gepaart werden nur Seeds mit endlichem Trend in BEIDEN Systemen.
-    `effect` heißt, dass das Intervall der gepaarten Differenz die Null ausschließt; `meets_expected_direction`, dass zusätzlich
-    das Vorzeichen der Differenz zu `rule["expected_direction_of_difference"]` passt (Vorzeichen der Differenz CHRL minus
-    Baseline, nicht der Korrelation von CHRL allein). Das ist kein bestätigtes Ergebnis: `hypothesis_confirmed` kommt unverändert
-    aus der Regel und sagt, ob die Erwartung vor den Ergebnissen bestätigt wurde. Das primäre Urteil ist das für
-    `primary_metric`, `primary_range` und `main_cell` der Regel, alle anderen Zellen, Metriken und Bereiche sind explorativ.
-    Eine Zelle nur eines Systems liefert NaN und `n_pairs` 0.
+    Gruppenmittel (`baseline_mean`, `chrl_mean`) nutzen alle Läufe eines Systems, `mean_paired_baseline` und
+    `mean_paired_chrl` nur die gepaarten Seeds (ihre Differenz ist `mean_diff`). Zu jedem Mittel stehen Bootstrap-Intervall
+    (`*ci_low`, `*ci_high`) und t-Intervall (`*ci_t_low`, `*ci_t_high`).
+    `effect` heißt, dass das Intervall der gepaarten Differenz nach `rule["effect_interval"]` (`t` oder `bootstrap`) die Null
+    ausschließt und die Zelle nicht unvollständig ist (`incomplete`: weniger Paare als `min_seeds`; die Zahlen bleiben
+    trotzdem stehen); `meets_expected_direction`, dass zusätzlich das Vorzeichen der Differenz zu
+    `rule["expected_direction_of_difference"]` passt (Vorzeichen der Differenz CHRL minus Baseline, nicht der Korrelation von
+    CHRL allein). `verdict` fasst das in genau einem Wert aus `VERDICTS` zusammen. Das ist kein bestätigtes Ergebnis:
+    `hypothesis_confirmed` kommt unverändert aus der Regel und sagt, ob die Erwartung vor den Ergebnissen bestätigt wurde. Das
+    primäre Urteil ist das für `primary_metric`, `primary_range` und `main_cell` der Regel, alle anderen Zellen, Metriken und
+    Bereiche sind explorativ. Eine Zelle nur eines Systems liefert NaN, `n_pairs` 0 und das Urteil "unvollständig".
     """
     key = "expected_direction_of_difference"
     if rule[key] not in _SIGN:
         raise ValueError(f"{key} muss negative oder positive sein: {rule[key]!r}")
+    effect_interval(rule)
     _require_columns(trends, ["system", "seed", "cell", "trend"])
     unknown = sorted(set(trends["system"]) - {BASELINE, CHRL})
     if unknown:
@@ -232,20 +252,27 @@ def compare_systems(trends: pd.DataFrame, rule: dict) -> dict:
         by_system = {system: part[part["system"] == system].set_index("seed")["trend"].astype(float)
                      for system in (BASELINE, CHRL)}
         seeds = sorted(set(by_system[BASELINE].index) & set(by_system[CHRL].index))
-        diffs = np.array([by_system[CHRL][seed] - by_system[BASELINE][seed] for seed in seeds], dtype=float)
-        base_mean, base_low, base_high = _mean_ci(by_system[BASELINE].to_numpy(), rule)
-        chrl_mean, chrl_low, chrl_high = _mean_ci(by_system[CHRL].to_numpy(), rule)
-        mean_diff, ci_low, ci_high = _mean_ci(diffs, rule)
+        paired = {system: np.array([by_system[system][seed] for seed in seeds], dtype=float) for system in (BASELINE, CHRL)}
+        diffs = paired[CHRL] - paired[BASELINE]
+        base_mean, base_low, base_high, base_t_low, base_t_high = _mean_ci(by_system[BASELINE].to_numpy(), rule)
+        chrl_mean, chrl_low, chrl_high, chrl_t_low, chrl_t_high = _mean_ci(by_system[CHRL].to_numpy(), rule)
+        mean_diff, ci_low, ci_high, ci_t_low, ci_t_high = _mean_ci(diffs, rule)
         d_z, hedges_g = effect_sizes(diffs)
-        effect = bool(math.isfinite(ci_low) and math.isfinite(ci_high) and (ci_low > 0 or ci_high < 0))
+        incomplete = bool(len(diffs) < rule["min_seeds"])
+        effect = effect_of((ci_low, ci_high), (ci_t_low, ci_t_high), rule, incomplete)
         direction = 0 if math.isnan(mean_diff) else int(np.sign(mean_diff))
         result[cell] = {
             "baseline_mean": base_mean, "baseline_ci_low": base_low, "baseline_ci_high": base_high,
+            "baseline_ci_t_low": base_t_low, "baseline_ci_t_high": base_t_high,
             "chrl_mean": chrl_mean, "chrl_ci_low": chrl_low, "chrl_ci_high": chrl_high,
+            "chrl_ci_t_low": chrl_t_low, "chrl_ci_t_high": chrl_t_high,
             "n_baseline": len(by_system[BASELINE]), "n_chrl": len(by_system[CHRL]),
-            "mean_diff": mean_diff, "ci_low": ci_low, "ci_high": ci_high, "d_z": d_z, "hedges_g": hedges_g,
-            "n_pairs": len(diffs), "incomplete": bool(len(diffs) < rule["min_seeds"]),
+            "mean_paired_baseline": float(paired[BASELINE].mean()) if len(seeds) else math.nan,
+            "mean_paired_chrl": float(paired[CHRL].mean()) if len(seeds) else math.nan,
+            "mean_diff": mean_diff, "ci_low": ci_low, "ci_high": ci_high, "ci_t_low": ci_t_low, "ci_t_high": ci_t_high,
+            "d_z": d_z, "hedges_g": hedges_g, "n_pairs": len(diffs), "incomplete": incomplete,
             "effect": effect, "direction": direction, "meets_expected_direction": bool(effect and direction == expected),
+            "verdict": _verdict(incomplete, effect, direction, expected),
             "hypothesis_confirmed": bool(rule["hypothesis_confirmed"]),
         }
     return result

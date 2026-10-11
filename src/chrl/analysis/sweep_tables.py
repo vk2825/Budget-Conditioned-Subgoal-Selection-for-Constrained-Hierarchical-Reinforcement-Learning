@@ -1,17 +1,23 @@
 """Ergebnistabellen für RQ1 und RQ2 aus den `eval_summary.json` der Sweep-Läufe.
 
 `load_sweep` liest je erwartetem Lauf die Bewertung und prüft sie gegen Matrix und Regel (configs/sweep_analysis.yaml),
-`cell_table` mittelt je Zelle und System über die Seeds (Bootstrap-Intervall), `paired_difference` bildet je Zelle die
-Differenz CHRL minus Baseline je Seed mit Effektgröße. Nur Läufe mit Status `ok` zählen; fehlen Seeds, wird das
-ausgewiesen (`n_seeds`, `incomplete`) und nie stillschweigend über weniger Seeds gemittelt.
+`cell_table` mittelt je Zelle und System über die Seeds (Bootstrap- und t-Intervall), `paired_difference` bildet je Zelle
+die Differenz CHRL minus Baseline je Seed mit Effektgröße und Effekturteil. Nur Läufe mit Status `ok` zählen; fehlen Seeds,
+wird das ausgewiesen (`n_seeds`, `incomplete`) und nie stillschweigend über weniger Seeds gemittelt.
+
+Das Effekturteil stützt sich auf das Intervall, das die Regel in `effect_interval` nennt (`t` oder `bootstrap`). Das
+Perzentil-Bootstrap-Intervall eines Mittels deckt bei 5 Seeds den wahren Wert nur in etwa 82 % der Fälle (gemessen), das
+t-Intervall in etwa 93 %; beide Intervalle stehen in den Tabellen.
 """
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.stats import t as student_t
 
 from chrl.analysis.metrics import bootstrap_ci
 from chrl.launch.matrix import expand_matrix
@@ -38,10 +44,11 @@ _RULE_PINNED_KEYS = ("k", "goal_scale", "env_id")
 # festgehalten, nicht geprüft.
 UNIFORM_KEYS = ("config_hash", "hiro_config_hash", "k", "goal_scale", "env_id", "model_total_steps")
 RUN_COLUMNS = ["run_id", "system", "budget", "episode_len", "seed", "status", "reason", "ret", "cost", "satisfaction_rate"]
-CELL_COLUMNS = ["system", "budget", "episode_len", "metric", "mean", "ci_low", "ci_high", "n_seeds", "n_expected",
-                "incomplete"]
-PAIRED_COLUMNS = ["budget", "episode_len", "metric", "mean_diff", "ci_low", "ci_high", "d_z", "hedges_g", "n_pairs",
-                  "incomplete"]
+CELL_COLUMNS = ["system", "budget", "episode_len", "metric", "mean", "ci_low", "ci_high", "ci_t_low", "ci_t_high",
+                "n_seeds", "n_expected", "incomplete"]
+PAIRED_COLUMNS = ["budget", "episode_len", "metric", "mean_paired_baseline", "mean_paired_chrl", "mean_diff", "ci_low",
+                  "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete", "effect", "direction"]
+EFFECT_INTERVALS = ("t", "bootstrap")  # erlaubte Werte von effect_interval in der Regel
 
 
 def csv_fingerprint(data: bytes) -> tuple[int, str]:
@@ -215,11 +222,44 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
     return df
 
 
+def t_interval(values: Sequence[float], alpha: float) -> tuple[float, float]:
+    """Student-t-Intervall (1 - alpha) des Mittels: Mittel ± t(1 - alpha/2; n - 1) * s / sqrt(n), s mit ddof 1.
+
+    Weniger als 2 Werte: NaN.
+    """
+    array = np.asarray(values, dtype=float)
+    n = len(array)
+    if n < 2:
+        return math.nan, math.nan
+    mean = float(array.mean())
+    half = float(student_t.ppf(1 - alpha / 2, n - 1) * array.std(ddof=1) / math.sqrt(n))
+    return mean - half, mean + half
+
+
+def effect_interval(rule: dict) -> str:
+    """Das Intervall, auf das sich das Effekturteil stützt (`rule["effect_interval"]`); jeder andere Wert ist ein Fehler."""
+    choice = rule.get("effect_interval")
+    if choice not in EFFECT_INTERVALS:
+        raise ValueError(f"effect_interval muss t oder bootstrap sein: {choice!r}")
+    return choice
+
+
+def effect_of(bootstrap: tuple[float, float], t: tuple[float, float], rule: dict, incomplete: bool) -> bool:
+    """Effekt heißt: das Intervall nach `effect_interval` der Regel schließt die Null aus (NaN: kein Effekt). Eine
+    unvollständige Zelle (weniger Paare als `min_seeds`) hat nie einen Effekt; ihre Zahlen bleiben trotzdem stehen."""
+    low, high = {"bootstrap": bootstrap, "t": t}[effect_interval(rule)]
+    return bool(not incomplete and math.isfinite(low) and math.isfinite(high) and (low > 0 or high < 0))
+
+
+def _mean_or_nan(values: np.ndarray) -> float:
+    return float(values.mean()) if len(values) else math.nan
+
+
 def cell_table(df: pd.DataFrame, rule: dict) -> pd.DataFrame:
-    """Je (System, Budget, Episodenlänge) und Metrik: Mittel über die gültigen Seeds mit Bootstrap-Intervall.
+    """Je (System, Budget, Episodenlänge) und Metrik: Mittel über die gültigen Seeds mit Bootstrap- und t-Intervall.
 
     `n_seeds` zählt die Läufe mit Status `ok`, `n_expected` alle Läufe der Zelle, `incomplete` ist `n_seeds < min_seeds`.
-    Mit weniger als 2 gültigen Seeds ist das Intervall NaN, ohne gültigen Seed auch das Mittel.
+    Mit weniger als 2 gültigen Seeds sind die Intervalle NaN, ohne gültigen Seed auch das Mittel.
     """
     rows = []
     for (system, budget, episode_len), group in df.groupby(["system", "budget", "episode_len"], sort=False):
@@ -229,44 +269,60 @@ def cell_table(df: pd.DataFrame, rule: dict) -> pd.DataFrame:
             ci_low = ci_high = math.nan
             if len(values) >= 2:
                 ci_low, ci_high = bootstrap_ci(values, rule["n_boot"], rule["alpha"], rule["bootstrap_seed"])
+            ci_t_low, ci_t_high = t_interval(values, rule["alpha"])
             rows.append({"system": system, "budget": budget, "episode_len": episode_len, "metric": metric,
-                         "mean": float(values.mean()) if len(values) else math.nan, "ci_low": ci_low, "ci_high": ci_high,
-                         "n_seeds": len(values), "n_expected": len(group), "incomplete": len(values) < rule["min_seeds"]})
+                         "mean": _mean_or_nan(values), "ci_low": ci_low, "ci_high": ci_high, "ci_t_low": ci_t_low,
+                         "ci_t_high": ci_t_high, "n_seeds": len(values), "n_expected": len(group),
+                         "incomplete": len(values) < rule["min_seeds"]})
     return pd.DataFrame(rows, columns=CELL_COLUMNS)
 
 
 def effect_sizes(diffs: np.ndarray) -> tuple[float, float]:
     """(d_z, Hedges g) der Differenzen: d_z = Mittel / Streuung (ddof 1), g = d_z * J mit J = 1 - 3 / (4 (n - 1) - 1).
 
-    Weniger als 2 Paare: NaN. Haben alle Differenzen denselben Wert, ist die Streuung 0: d_z = 0 bei Differenz 0,
-    sonst NaN (keine unendliche Effektgröße).
+    Weniger als 2 Paare: beide NaN. Hedges g braucht mindestens 3 Paare (bei 2 Paaren ist J = 0 und g sähe wie "kein
+    Effekt" aus), sonst NaN. Haben alle Differenzen denselben Wert, ist die Streuung 0: d_z = 0 bei Differenz 0, sonst NaN
+    (keine unendliche Effektgröße).
     """
     n = len(diffs)
     if n < 2:
         return math.nan, math.nan
     if np.ptp(diffs) == 0:  # exakt gleiche Werte; ein Vergleich der Streuung mit 0 wäre durch Rundung unsicher
-        return (0.0, 0.0) if diffs[0] == 0 else (math.nan, math.nan)
-    d_z = float(diffs.mean() / diffs.std(ddof=1))
-    return d_z, d_z * (1 - 3 / (4 * (n - 1) - 1))
+        d_z = 0.0 if diffs[0] == 0 else math.nan
+    else:
+        d_z = float(diffs.mean() / diffs.std(ddof=1))
+    return d_z, (d_z * (1 - 3 / (4 * (n - 1) - 1)) if n >= 3 else math.nan)
 
 
 def paired_difference(df: pd.DataFrame, metric: str, rule: dict) -> pd.DataFrame:
     """Je Zelle die Differenz CHRL minus Baseline je Seed, nur über Seeds, die in beiden Systemen `ok` sind.
 
-    Liefert Mittel der Differenzen mit Bootstrap-Intervall über die Differenzen, `d_z` und Hedges g sowie `n_pairs`;
-    `incomplete` ist `n_pairs < min_seeds`.
+    Liefert die Mittel beider Systeme über genau diese Seeds (`mean_paired_baseline`, `mean_paired_chrl`; ihre Differenz ist
+    `mean_diff`, die Mittel von `cell_table` nutzen dagegen alle gültigen Seeds eines Systems), das Mittel der Differenzen
+    mit Bootstrap- und t-Intervall, `d_z` und Hedges g sowie `n_pairs`; `incomplete` ist `n_pairs < min_seeds`. `effect`
+    folgt `effect_of` (Intervall nach `effect_interval`, nie bei `incomplete`), `direction` ist das Vorzeichen von
+    `mean_diff` (0 ohne Paare).
     """
+    effect_interval(rule)  # falscher Wert der Regel: Fehler auch dann, wenn keine Zelle Paare hat
     rows = []
     for (budget, episode_len), group in df.groupby(["budget", "episode_len"], sort=False):
         valid = group[group["status"] == "ok"]
         by_system = {system: valid[valid["system"] == system].set_index("seed")[metric] for system in (BASELINE, CHRL)}
         seeds = sorted(set(by_system[BASELINE].index) & set(by_system[CHRL].index))
-        diffs = np.array([by_system[CHRL][seed] - by_system[BASELINE][seed] for seed in seeds], dtype=float)
+        paired = {system: np.array([by_system[system][seed] for seed in seeds], dtype=float) for system in (BASELINE, CHRL)}
+        diffs = paired[CHRL] - paired[BASELINE]
         ci_low = ci_high = math.nan
         if len(diffs) >= 2:
             ci_low, ci_high = bootstrap_ci(diffs, rule["n_boot"], rule["alpha"], rule["bootstrap_seed"])
+        ci_t_low, ci_t_high = t_interval(diffs, rule["alpha"])
         d_z, hedges_g = effect_sizes(diffs)
+        mean_diff = _mean_or_nan(diffs)
+        incomplete = len(diffs) < rule["min_seeds"]
         rows.append({"budget": budget, "episode_len": episode_len, "metric": metric,
-                     "mean_diff": float(diffs.mean()) if len(diffs) else math.nan, "ci_low": ci_low, "ci_high": ci_high,
-                     "d_z": d_z, "hedges_g": hedges_g, "n_pairs": len(diffs), "incomplete": len(diffs) < rule["min_seeds"]})
+                     "mean_paired_baseline": _mean_or_nan(paired[BASELINE]), "mean_paired_chrl": _mean_or_nan(paired[CHRL]),
+                     "mean_diff": mean_diff, "ci_low": ci_low, "ci_high": ci_high, "ci_t_low": ci_t_low,
+                     "ci_t_high": ci_t_high, "d_z": d_z, "hedges_g": hedges_g, "n_pairs": len(diffs),
+                     "incomplete": incomplete,
+                     "effect": effect_of((ci_low, ci_high), (ci_t_low, ci_t_high), rule, incomplete),
+                     "direction": 0 if math.isnan(mean_diff) else int(np.sign(mean_diff))})
     return pd.DataFrame(rows, columns=PAIRED_COLUMNS)

@@ -6,8 +6,10 @@ Status und Grund aufgelistet und macht das Ergebnis unvollständig. Geschrieben 
 
 - `rq3_bins.csv`: je System und Zelle die Behältertabelle von `bin_by_budget` (Mittel und Bootstrap-Intervall je Behälter),
 - `rq3_trends.csv`: je Lauf, Metrik und Bereich der Trend von `within_run_trend` mit Datenbasis und, bei NaN, dem Grund,
-- `rq3_comparison.json`: je Metrik, Bereich und Zelle die seed-gepaarte Differenz CHRL minus Baseline (`compare_systems`),
-  dazu das primäre Urteil, die Warnungen, die unvollständigen Läufe und die angewandte Regel,
+- `rq3_comparison.json`: je Metrik, Bereich und Zelle die seed-gepaarte Differenz CHRL minus Baseline (`compare_systems`,
+  Bootstrap- und t-Intervall), dazu das primäre Urteil (`primary.verdict`: "unvollständig", "kein Effekt", "Effekt in
+  erwarteter Richtung" oder "Effekt entgegen der Erwartung", nach dem Intervall `effect_interval` der Regel), die
+  Warnungen, die unvollständigen Läufe und die angewandte Regel,
 - `rq3_density.csv`: die 2D-Verteilung der Subziele (Langformat, 20 Felder je Achse),
 - `rq3_clearance_<Zelle>.png` und `rq3_density_<Zelle>.png` je Zelle.
 
@@ -34,7 +36,8 @@ import pandas as pd  # noqa: E402
 import yaml  # noqa: E402
 
 from chrl.analysis.curves import SYSTEMS  # noqa: E402
-from chrl.analysis.rq3 import bin_by_budget, compare_systems, goal_density, trend_support, within_run_trend  # noqa: E402
+from chrl.analysis.rq3 import (INCOMPLETE, bin_by_budget, compare_systems, goal_density, trend_support,  # noqa: E402
+                               within_run_trend)
 from chrl.analysis.rq3_plots import plot_clearance, plot_density  # noqa: E402
 from chrl.analysis.sweep_tables import SUMMARY_FILE, load_sweep  # noqa: E402
 
@@ -96,8 +99,10 @@ def _share(value) -> str:
     return "nicht berechenbar" if value is None or math.isnan(value) else f"{value:.3f}"
 
 
-def _interval(low, high) -> str:
-    return "" if low is None or math.isnan(low) or math.isnan(high) else f" [{low:+.3f}, {high:+.3f}]"
+def _interval(low, high, name: str = "") -> str:
+    if low is None or math.isnan(low) or math.isnan(high):
+        return ""
+    return f" {name + ' ' if name else ''}[{low:+.3f}, {high:+.3f}]"
 
 
 def _load_decisions(runs_dir: Path, run: pd.Series, cell: str) -> pd.DataFrame:
@@ -158,13 +163,16 @@ def _print_summary(runs: pd.DataFrame, incomplete: pd.DataFrame, trends: pd.Data
     if verdict is None:
         print("  keine Auswertung: die Zelle hat keine gültigen Läufe")
     else:
-        print(f"  CHRL {_num(verdict['chrl_mean'])}{_interval(verdict['chrl_ci_low'], verdict['chrl_ci_high'])} "
+        print(f"  CHRL {_num(verdict['chrl_mean'])}{_interval(verdict['chrl_ci_t_low'], verdict['chrl_ci_t_high'], 't')} "
               f"(n={verdict['n_chrl']}), Baseline {_num(verdict['baseline_mean'])}"
-              f"{_interval(verdict['baseline_ci_low'], verdict['baseline_ci_high'])} (n={verdict['n_baseline']})")
+              f"{_interval(verdict['baseline_ci_t_low'], verdict['baseline_ci_t_high'], 't')} (n={verdict['n_baseline']})")
         print(f"  gepaarte Differenz CHRL minus Baseline {_num(verdict['mean_diff'])}"
-              f"{_interval(verdict['ci_low'], verdict['ci_high'])}, n_pairs={verdict['n_pairs']}, "
+              f"{_interval(verdict['ci_t_low'], verdict['ci_t_high'], 't')}"
+              f"{_interval(verdict['ci_low'], verdict['ci_high'], 'Bootstrap')}, n_pairs={verdict['n_pairs']} "
+              f"(gepaarte Mittel CHRL {_num(verdict['mean_paired_chrl'])}, Baseline {_num(verdict['mean_paired_baseline'])}), "
               f"incomplete={verdict['incomplete']}, effect={verdict['effect']}, "
               f"meets_expected_direction={verdict['meets_expected_direction']}")
+    print(f"  Urteil ({rule['effect_interval']}-Intervall): {primary['verdict']}")
     basis = result["share_at_one_basis"]
     print(f"  share_at_one ({basis['metric']}, {basis['range']}; Anteil der Entscheidungen mit b_frac = 1): "
           + ", ".join(f"{name} {_share(result['share_at_one'].get(system, {}).get(cell))}" for system, (name, _) in SYSTEMS.items()))
@@ -172,8 +180,10 @@ def _print_summary(runs: pd.DataFrame, incomplete: pd.DataFrame, trends: pd.Data
         check = result["comparison"][metric]["informative"].get(cell)
         if check is not None:
             print(f"  Sensitivität (Bereich informative): gepaarte Differenz {_num(check['mean_diff'])}"
-                  f"{_interval(check['ci_low'], check['ci_high'])}, n_pairs={check['n_pairs']}, effect={check['effect']}, "
-                  f"meets_expected_direction={check['meets_expected_direction']}")
+                  f"{_interval(check['ci_t_low'], check['ci_t_high'], 't')}"
+                  f"{_interval(check['ci_low'], check['ci_high'], 'Bootstrap')}, n_pairs={check['n_pairs']}, "
+                  f"effect={check['effect']}, meets_expected_direction={check['meets_expected_direction']}, "
+                  f"Urteil: {check['verdict']}")
     print(COST_FREQUENCY_NOTE)
     for warning in result["warnings"]:
         print(f"Warnung: {warning}")
@@ -243,7 +253,8 @@ def analyze(args: argparse.Namespace) -> int:
     result = {
         "comparison": comparison,
         "primary": {"metric": rule["primary_metric"], "range": rule["primary_range"], "cell": main_cell,
-                    "result": primary_result},
+                    "verdict": INCOMPLETE if primary_result is None else primary_result["verdict"],
+                    "effect_interval": rule["effect_interval"], "result": primary_result},
         "hypothesis_confirmed": bool(rule["hypothesis_confirmed"]),
         "share_at_one": share,
         "share_at_one_basis": {"metric": rule["primary_metric"], "range": rule["primary_range"]},
