@@ -426,3 +426,22 @@ def test_unreadable_rule_or_matrix_or_no_run_directory_aborts_with_a_traceback(t
     (tmp_path / "leer").mkdir()
     process, _ = _run(tmp_path, tmp_path / "leer")  # Ordner existiert, aber kein einziger Laufordner
     assert process.returncode == 2
+
+
+def test_an_abort_after_the_tables_are_computed_leaves_no_output_files(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(yaml.safe_dump({**RULE, "rq1_cell": {"budget": 99, "episode_len": 1000}}), encoding="utf-8")  # nicht in der Matrix
+    process, out = _run(tmp_path, runs, rule=rule)
+    assert process.returncode == 2 and "Traceback" in process.stderr
+    assert not any((out / name).exists() for name in ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv"))
+
+
+def test_a_failing_deletion_of_an_old_output_file_is_an_abort_with_exit_code_two(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    out = tmp_path / "out"
+    (out / "sweep_runs.csv").mkdir(parents=True)  # ein Ordner statt Datei: unlink schlägt fehl (unter Windows wie Excel-Sperre)
+    process, _ = _run(tmp_path, runs)
+    assert process.returncode == 2 and "Traceback" in process.stderr

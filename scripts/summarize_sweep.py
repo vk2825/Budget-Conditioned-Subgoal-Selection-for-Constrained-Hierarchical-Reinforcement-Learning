@@ -54,7 +54,13 @@ def _print_summary(runs: pd.DataFrame, cells: pd.DataFrame, paired: pd.DataFrame
         print(f"  {metric}: {parts[0]} | {parts[1]} | {change} ({diff['n_pairs']} Paare)")
 
 
+def _remove_outputs(out_dir: Path) -> None:
+    for name in OUTPUT_FILES:
+        (out_dir / name).unlink(missing_ok=True)
+
+
 def summarize(args: argparse.Namespace) -> int:
+    _remove_outputs(args.out_dir)  # schlägt das fehl (z. B. Datei in Excel offen), ist das ein Abbruch mit Exit-Code 2
     rule = yaml.safe_load(args.rule.read_text(encoding="utf-8"))
     matrix = yaml.safe_load(args.matrix.read_text(encoding="utf-8"))
     if not args.runs_dir.is_dir():
@@ -81,12 +87,14 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, default=REPO / "results")
     p.add_argument("--allow-incomplete", action="store_true", help="auch mit unvollständigen Zellen oder ungültigen Läufen Exit-Code 0")
     args = p.parse_args()
-    for name in OUTPUT_FILES:  # alte Tabellen dürfen nach einem Abbruch nicht gültig aussehen
-        (args.out_dir / name).unlink(missing_ok=True)
     try:
         code = summarize(args)
     except Exception:
         traceback.print_exc()
+        try:  # nach einem Abbruch darf keine Tabelle gültig aussehen, auch keine halb geschriebene Menge
+            _remove_outputs(args.out_dir)
+        except OSError:
+            print("Hinweis: die Ausgabedateien konnten nicht entfernt werden und sind nicht gültig.", file=sys.stderr)
         sys.exit(2)
     sys.exit(code)
 
