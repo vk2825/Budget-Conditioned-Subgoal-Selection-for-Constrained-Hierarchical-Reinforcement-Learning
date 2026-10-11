@@ -3,18 +3,30 @@
 edges: [-.inf, 0.0, 0.25, 0.5, 0.75, .inf]   # Behälterkanten von b_frac = b_t / B, je [lo, hi); unter 0 ist das Budget überschritten
 min_count: 50                 # Behälter mit weniger Entscheidungen insgesamt bekommen NaN statt Mittel und Intervall
 min_runs: 3                   # ... ebenso Behälter, in denen weniger Läufe (Seeds) mindestens eine Entscheidung haben
-time_bins: 4                  # gleich breite Zeitabschnitte (Entscheidungsindex) je Episode für den Trend innerhalb eines Laufs
+# Trend innerhalb eines Laufs: null = ein Abschnitt je genauem Entscheidungsindex der Episode. b_t fällt mit der Zeit, in
+# breiteren Abschnitten bliebe ein Zeiteffekt des Abstands als Budgettrend stehen (gemessen an synthetischen Daten, wächst mit der
+# Episodenlänge). Entscheidung 0 hat immer b_frac 1,0 und fällt von selbst heraus.
+time_bins: null
 metrics: [clear_goal, clear_delta]   # Abstand des Subziels zum Hazard-Rand und Differenz zum Abstand des Agenten (clear_goal - clear_agent)
-trend_ranges:                 # Bereiche von b_frac für den Trend: alle Entscheidungen bzw. nur b_frac >= 0
-  all: null
-  nonnegative: 0.0
+# Bereiche von b_frac für den Trend (min_b_frac inklusive, max_b_frac exklusive). "informative" nimmt nur Entscheidungen nach
+# der ersten Kostenzahlung (b_frac < 1) und ist eine vorab festgelegte Sensitivitätsprüfung, weil Episoden ohne Kosten bei 1,0
+# bleiben und den Trend zu 0 ziehen.
+trend_ranges:
+  all: {min_b_frac: null, max_b_frac: null}
+  nonnegative: {min_b_frac: 0.0, max_b_frac: null}
+  informative: {min_b_frac: null, max_b_frac: 1.0}
+min_informative: 30           # weniger Entscheidungen mit b_frac < 1 in den brauchbaren Abschnitten: Trend des Laufs ist NaN (Vorschlag, nicht gemessen)
 alpha: 0.05
 n_boot: 10000
 bootstrap_seed: 0
 min_seeds: 5                  # weniger gepaarte Seeds je Zelle gelten als unvollständig
-# Erwartung aus der Fragestellung: kleineres Restbudget, größerer Abstand der Subziele zu den Hazards, also eine negative
-# Korrelation des Abstands mit b_frac. Vanessa hat sie noch NICHT gegen das Exposé bestätigt. `hypothesis_confirmed` bleibt
-# false, bis sie bestätigt ist, und zwar bevor Ergebnisse angesehen werden.
-expected_direction: negative
+# Erwartung aus der Fragestellung (Vanessa hat sie noch NICHT gegen das Exposé bestätigt):
+# Primär: Der Trend (Spearman von clear_goal gegen b_frac, innerhalb fester Entscheidungsindizes) ist in main_cell für CHRL
+# negativer als für die Baseline, also gepaarte Differenz CHRL minus Baseline < 0. Alles andere ist explorativ.
+# Das Ergebnisfeld meets_expected_direction sagt nur, dass Effekt und Vorzeichen dazu passen; es ist KEIN bestätigtes Ergebnis.
+# hypothesis_confirmed bleibt false, bis Vanessa die Erwartung bestätigt hat, und zwar bevor Ergebnisse angesehen werden.
+expected_direction_of_difference: negative
 hypothesis_confirmed: false
+primary_metric: clear_goal    # das primäre Urteil gilt für diese Metrik, diesen Bereich (Schlüssel aus trend_ranges) und main_cell
+primary_range: all
 main_cell: {budget: 25, episode_len: 1000}

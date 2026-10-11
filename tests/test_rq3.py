@@ -9,7 +9,7 @@ import yaml
 from scipy.stats import spearmanr
 
 from chrl.analysis.metrics import bootstrap_ci
-from chrl.analysis.rq3 import bin_by_budget, compare_systems, goal_density, within_run_trend
+from chrl.analysis.rq3 import bin_by_budget, compare_systems, goal_density, trend_support, within_run_trend
 
 RULE = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs" / "rq3_rule.yaml").read_text(encoding="utf-8"))
 EDGES = [-math.inf, 0.0, 0.25, 0.5, 0.75, math.inf]
@@ -39,12 +39,17 @@ def _bin(table, label_lo):
 
 def test_committed_rule_has_the_registered_values():
     assert RULE == {
-        "edges": [-math.inf, 0.0, 0.25, 0.5, 0.75, math.inf], "min_count": 50, "min_runs": 3, "time_bins": 4,
-        "metrics": ["clear_goal", "clear_delta"], "trend_ranges": {"all": None, "nonnegative": 0.0},
-        "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0, "min_seeds": 5, "expected_direction": "negative",
-        "hypothesis_confirmed": False, "main_cell": {"budget": 25, "episode_len": 1000},
+        "edges": [-math.inf, 0.0, 0.25, 0.5, 0.75, math.inf], "min_count": 50, "min_runs": 3, "time_bins": None,
+        "metrics": ["clear_goal", "clear_delta"],
+        "trend_ranges": {"all": {"min_b_frac": None, "max_b_frac": None},
+                         "nonnegative": {"min_b_frac": 0.0, "max_b_frac": None},
+                         "informative": {"min_b_frac": None, "max_b_frac": 1.0}},
+        "min_informative": 30, "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0, "min_seeds": 5,
+        "expected_direction_of_difference": "negative", "hypothesis_confirmed": False,
+        "primary_metric": "clear_goal", "primary_range": "all", "main_cell": {"budget": 25, "episode_len": 1000},
     }
     assert RULE["hypothesis_confirmed"] is False  # bleibt false, bis die Erwartung bestätigt ist
+    assert RULE["primary_metric"] in RULE["metrics"] and RULE["primary_range"] in RULE["trend_ranges"]
 
 
 # ---------- bin_by_budget ----------
@@ -142,16 +147,40 @@ def test_bad_edges_and_missing_columns_are_errors():
         bin_by_budget(table.drop(columns=["clear_agent"]), EDGES, min_count=1, **BOOT)
 
 
-def test_baseline_control_uses_the_same_analysis_and_ignores_the_system_columns():
+def test_baseline_control_uses_the_same_analysis_for_a_single_system():
     rows = {f"r{i}": [(0.1 * j, 1.0 + j + i, 0.5) for j in range(10)] for i in range(3)}
     plain = _runs(rows)
-    as_baseline = plain.assign(system="hiro_baseline", use_budget=False)
-    as_chrl = plain.assign(system="chrl", use_budget=True)
     reference = bin_by_budget(plain, EDGES, min_count=1, **BOOT)
-    pd.testing.assert_frame_equal(bin_by_budget(as_baseline, EDGES, min_count=1, **BOOT), reference)
-    pd.testing.assert_frame_equal(bin_by_budget(as_chrl, EDGES, min_count=1, **BOOT), reference)
-    assert within_run_trend(as_baseline[as_baseline["run_id"] == "r0"], 2) == within_run_trend(
-        as_chrl[as_chrl["run_id"] == "r0"], 2)
+    for system, use_budget in (("hiro_baseline", False), ("chrl", True)):  # eine einheitliche Systemspalte stört nicht
+        labelled = plain.assign(system=system, use_budget=use_budget, cell="B25_T1000")
+        pd.testing.assert_frame_equal(bin_by_budget(labelled, EDGES, min_count=1, **BOOT), reference)
+        assert within_run_trend(labelled[labelled["run_id"] == "r0"], 2) == within_run_trend(
+            plain[plain["run_id"] == "r0"], 2)
+
+
+def test_mixed_systems_or_cells_in_one_table_are_an_error():
+    table = _runs({"a": [(0.6, 1.0, 0.0)] * 3, "b": [(0.6, 1.0, 0.0)] * 3})
+    table["system"] = ["hiro_baseline"] * 3 + ["chrl"] * 3
+    with pytest.raises(ValueError, match="system"):
+        bin_by_budget(table, EDGES, min_count=1, **BOOT)
+    with pytest.raises(ValueError, match="system"):
+        goal_density(table, bins=2, edges=EDGES, extent=1.0)
+    cells = table.drop(columns="system").assign(cell=["B25_T1000"] * 3 + ["B25_T500"] * 3)
+    with pytest.raises(ValueError, match="cell"):
+        bin_by_budget(cells, EDGES, min_count=1, **BOOT)
+    with pytest.raises(ValueError, match="cell"):
+        goal_density(cells, bins=2, edges=EDGES, extent=1.0)
+
+
+def test_missing_run_ids_are_an_error():
+    table = _runs({"a": [(0.6, 1.0, 0.0)] * 3, "b": [(0.6, 1.0, 0.0)] * 3})
+    table.loc[2, "run_id"] = None
+    with pytest.raises(ValueError, match="run_id"):
+        bin_by_budget(table, EDGES, min_count=1, **BOOT)
+    with pytest.raises(ValueError, match="run_id"):
+        within_run_trend(table, time_bins=1)
+    with pytest.raises(ValueError, match="run_id"):
+        goal_density(table, bins=2, edges=EDGES, extent=1.0)
 
 
 # ---------- within_run_trend ----------
@@ -253,6 +282,116 @@ def test_no_usable_stratum_or_empty_run_gives_nan_and_bad_input_is_an_error():
         within_run_trend(two_runs, time_bins=1)
 
 
+# ---------- Trend je Entscheidungsindex (R19), Datenbasis (R20) ----------
+
+def _simulate(seed, clear, episodes=100, n_dec=40, cost_scale=1.0, share_with_costs=1.0, budget=25.0):
+    """Ein Lauf: `episodes` Episoden mit `n_dec` Entscheidungen; b_frac fällt monoton durch zufällige Kosten (nur in dem Anteil
+    `share_with_costs` der Episoden gibt es überhaupt Kosten). `clear(b_frac, decision, rng)` liefert den Abstand des Subziels."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for episode in range(episodes):
+        has_costs = rng.random() < share_with_costs
+        spent = 0.0
+        for decision in range(n_dec):
+            b_frac = 1.0 - spent / budget
+            rows.append({"run_id": "r0", "episode": episode, "decision": decision, "b_frac": b_frac,
+                         "clear_goal": clear(b_frac, decision, rng), "clear_agent": 0.0})
+            if has_costs:
+                spent += rng.exponential(cost_scale)
+    return pd.DataFrame(rows)
+
+
+def _time_only(b_frac, decision, rng):
+    return 0.5 * decision + rng.normal(0.0, 1.0)  # hängt nur vom Entscheidungsindex ab
+
+
+def _budget_effect(b_frac, decision, rng):
+    return -6.0 * b_frac + rng.normal(0.0, 1.0)  # hängt nur vom Budget ab
+
+
+def test_exact_decision_index_strata_remove_a_pure_time_effect_that_wide_strata_leave_in():
+    table = _simulate(1, _time_only)  # ~40 Entscheidungen je Episode, 100 Episoden, kein Budgeteffekt
+    assert abs(within_run_trend(table, time_bins=None)) < 0.05
+    # vier gleich breite Abschnitte à 10 Indizes: b_frac fällt innerhalb des Abschnitts mit dem Index, der Abstand steigt mit ihm
+    assert within_run_trend(table, time_bins=4) < -0.05
+
+
+def test_a_budget_effect_at_fixed_decision_index_is_detected_with_exact_strata():
+    trend = within_run_trend(_simulate(2, _budget_effect), time_bins=None)
+    assert -0.8 < trend < -0.4  # Vorzeichen und grobe Größe (wahre Abhängigkeit -6 * b_frac plus Rauschen)
+
+
+def test_exact_strata_skip_decision_zero_and_give_the_same_trend_with_a_constant_decision_zero():
+    table = _simulate(3, _budget_effect, episodes=60, n_dec=10)
+    without_zero = table[table["decision"] > 0]
+    assert within_run_trend(table, time_bins=None) == pytest.approx(within_run_trend(without_zero, time_bins=None))
+    assert trend_support(table)["n_strata_used"] == 9  # Index 0 hat nur b_frac = 1,0
+
+
+def _support_table():
+    rows = [(0, 1.0, 1.0)] * 4                                              # Index 0: nur b_frac 1,0 -> übersprungen
+    rows += [(1, 1.0, 1.0), (1, 0.9, 2.0), (1, 0.8, 3.0), (1, 0.7, 4.0)]    # Index 1: 4 Entscheidungen, rho = -1
+    rows += [(2, 1.0, 1.0), (2, 1.0, 2.0), (2, 0.5, 3.0), (2, 0.4, 4.0)]    # Index 2: 3 verschiedene b_frac
+    rows += [(3, 0.5, 1.0), (3, 0.4, 2.0)]                                  # Index 3: nur 2 verschiedene -> übersprungen
+    return pd.DataFrame([{"run_id": "r0", "episode": i, "decision": d, "b_frac": b, "clear_goal": g, "clear_agent": 0.0}
+                         for i, (d, b, g) in enumerate(rows)])
+
+
+def test_trend_support_counts_the_decisions_behind_a_trend():
+    table = _support_table()
+    support = trend_support(table)
+    assert set(support) == {"n_decisions_used", "n_strata_used", "n_informative", "share_at_one"}
+    assert support["n_decisions_used"] == 8 and support["n_strata_used"] == 2
+    assert support["n_informative"] == 5 and support["share_at_one"] == pytest.approx(3 / 8)
+    rho_two = -4.5 / math.sqrt(4.5 * 5.0)  # Index 2: Ränge von b_frac [3,5; 3,5; 2; 1] gegen [1; 2; 3; 4]
+    assert within_run_trend(table) == pytest.approx((4 * -1.0 + 4 * rho_two) / 8)
+
+
+def test_trend_support_uses_the_same_selection_as_the_trend():
+    table = _support_table()
+    below_one = trend_support(table, max_b_frac=1.0)  # b_frac = 1,0 fällt weg (exklusive Obergrenze)
+    assert below_one["n_decisions_used"] == 3 and below_one["n_strata_used"] == 1 and below_one["n_informative"] == 3
+    assert below_one["share_at_one"] == 0.0
+    assert within_run_trend(table, max_b_frac=1.0) == pytest.approx(-1.0)
+    exclusive = trend_support(table.assign(b_frac=table["b_frac"].replace(0.9, 0.95)), max_b_frac=0.95)
+    assert exclusive["n_decisions_used"] == 0  # 0,95 selbst ist ausgeschlossen, darunter bleiben zu wenige verschiedene Werte
+    negative = _decisions([(0.2, 1.0, 0.0), (0.1, 2.0, 0.0), (0.0, 3.0, 0.0), (-0.1, 4.0, 0.0)]).assign(decision=0)
+    assert trend_support(negative)["n_decisions_used"] == 4
+    assert trend_support(negative, min_b_frac=0.0)["n_decisions_used"] == 3  # untere Grenze inklusive, Negatives fällt weg
+    assert within_run_trend(negative, min_b_frac=0.0) == pytest.approx(-1.0)
+    none_used = trend_support(table, min_b_frac=2.0)
+    assert none_used["n_decisions_used"] == 0 and none_used["n_strata_used"] == 0 and none_used["n_informative"] == 0
+    assert math.isnan(none_used["share_at_one"])
+
+
+def test_min_informative_turns_a_thin_trend_into_nan():
+    table = _support_table()  # 5 Entscheidungen mit b_frac < 1 in brauchbaren Abschnitten
+    assert math.isnan(within_run_trend(table, min_informative=6))
+    assert not math.isnan(within_run_trend(table, min_informative=5))
+    assert not math.isnan(within_run_trend(table, min_informative=0))
+
+
+def test_time_bins_none_and_integer_both_validate_and_integer_strata_still_work():
+    table = _grid(clear=lambda e, d: 10.0 * d + e)
+    assert within_run_trend(table, time_bins=4) == pytest.approx(-1.0)
+    assert within_run_trend(table, time_bins=None) == pytest.approx(-1.0)  # 4 Entscheidungen: Abschnitt = Index
+    with pytest.raises(ValueError, match="time_bins"):
+        trend_support(table, time_bins=0)
+    with pytest.raises(ValueError, match="metric"):
+        trend_support(table, metric="clear_agent")
+
+
+def test_cost_frequency_changes_the_share_at_one_and_the_informative_range_keeps_the_sign():
+    every = _simulate(4, _budget_effect, share_with_costs=1.0)
+    few = _simulate(5, _budget_effect, share_with_costs=0.2)  # 80 % der Episoden bleiben bei b_frac = 1,0
+    assert trend_support(every)["share_at_one"] == 0.0 and trend_support(few)["share_at_one"] > 0.6
+    informative = [within_run_trend(table, max_b_frac=1.0, min_informative=30) for table in (every, few)]
+    assert all(-0.9 < value < -0.4 for value in informative)  # gleiche wahre Abhängigkeit, gleiches Vorzeichen
+    assert abs(informative[0] - informative[1]) < 0.2
+    assert all(trend_support(table, max_b_frac=1.0)["share_at_one"] == 0.0 for table in (every, few))
+    assert trend_support(few, max_b_frac=1.0)["n_informative"] < trend_support(every, max_b_frac=1.0)["n_informative"]
+
+
 # ---------- compare_systems ----------
 
 BASE = [0.0, 0.1, -0.1, 0.05, -0.05]
@@ -290,22 +429,22 @@ def test_paired_comparison_reports_the_difference_interval_and_effect_sizes():
     assert result["effect"] is True and result["direction"] == -1
 
 
-def test_supports_hypothesis_depends_on_the_expected_direction():
+def test_meets_expected_direction_depends_on_the_expected_direction_of_the_difference():
     lower = _trends(BASE, [b - s for b, s in zip(BASE, SHIFT)])
     higher = _trends(BASE, [b + s for b, s in zip(BASE, SHIFT)])
     cell = "B25_T1000"
-    assert compare_systems(lower, _rule(expected_direction="negative"))[cell]["supports_hypothesis"] is True
-    assert compare_systems(lower, _rule(expected_direction="positive"))[cell]["supports_hypothesis"] is False
-    assert compare_systems(higher, _rule(expected_direction="positive"))[cell]["supports_hypothesis"] is True
-    wrong_way = compare_systems(higher, _rule(expected_direction="negative"))[cell]
-    assert wrong_way["effect"] is True and wrong_way["direction"] == 1 and wrong_way["supports_hypothesis"] is False
+    assert compare_systems(lower, _rule(expected_direction_of_difference="negative"))[cell]["meets_expected_direction"] is True
+    assert compare_systems(lower, _rule(expected_direction_of_difference="positive"))[cell]["meets_expected_direction"] is False
+    assert compare_systems(higher, _rule(expected_direction_of_difference="positive"))[cell]["meets_expected_direction"] is True
+    wrong_way = compare_systems(higher, _rule(expected_direction_of_difference="negative"))[cell]
+    assert wrong_way["effect"] is True and wrong_way["direction"] == 1 and wrong_way["meets_expected_direction"] is False
 
 
 def test_a_difference_whose_interval_contains_zero_is_no_effect():
     diffs = [-0.1, 0.1, -0.2, 0.25, 0.0]
     result = compare_systems(_trends(BASE, [b + d for b, d in zip(BASE, diffs)]), RULE)["B25_T1000"]
     assert result["ci_low"] < 0 < result["ci_high"]
-    assert result["effect"] is False and result["supports_hypothesis"] is False
+    assert result["effect"] is False and result["meets_expected_direction"] is False
     assert result["direction"] == 1  # Vorzeichen des Mittels (0,01), unabhängig vom Effekturteil
 
 
@@ -342,7 +481,7 @@ def test_a_cell_in_only_one_system_gives_nan_and_does_not_crash():
     solo = result["B10_T1000"]
     assert solo["n_baseline"] == 5 and solo["n_chrl"] == 0 and solo["n_pairs"] == 0
     assert solo["incomplete"] is True and solo["effect"] is False and solo["direction"] == 0
-    assert solo["supports_hypothesis"] is False
+    assert solo["meets_expected_direction"] is False
     for key in ("chrl_mean", "chrl_ci_low", "chrl_ci_high", "mean_diff", "ci_low", "ci_high", "d_z", "hedges_g"):
         assert math.isnan(solo[key]), key
     assert solo["baseline_mean"] == pytest.approx(np.mean(BASE))
@@ -370,8 +509,8 @@ def test_cells_are_independent_and_input_errors_are_loud():
     unknown = _trends(BASE, BASE).assign(system="other")
     with pytest.raises(ValueError, match="system"):
         compare_systems(unknown, RULE)
-    with pytest.raises(ValueError, match="expected_direction"):
-        compare_systems(_trends(BASE, BASE), _rule(expected_direction="up"))
+    with pytest.raises(ValueError, match="expected_direction_of_difference"):
+        compare_systems(_trends(BASE, BASE), _rule(expected_direction_of_difference="up"))
     with pytest.raises(ValueError, match="cell"):
         compare_systems(_trends(BASE, BASE).drop(columns=["cell"]), RULE)
 

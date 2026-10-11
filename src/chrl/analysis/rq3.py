@@ -38,6 +38,19 @@ def _require_finite(table: pd.DataFrame, columns: Sequence[str]) -> None:
             raise ValueError(f"{column} enthält nicht endliche Werte (NaN oder inf), z. B. {values[~np.isfinite(values)][0]}")
 
 
+def _require_run_ids(table: pd.DataFrame) -> None:
+    """Fehlt `run_id` bei einer Entscheidung, wäre die Zuordnung zu Läufen unklar: Fehler statt einer stillen Gruppe."""
+    if "run_id" in table.columns and table["run_id"].isna().any():
+        raise ValueError(f"run_id fehlt bei {int(table['run_id'].isna().sum())} Entscheidungen")
+
+
+def _require_single_system_and_cell(table: pd.DataFrame) -> None:
+    """Die Tabelle gehört zu einem System und einer Zelle; gemischte Tabellen würden die Systeme in einem Mittel vermengen."""
+    for column in ("system", "cell"):
+        if column in table.columns and table[column].nunique(dropna=False) > 1:
+            raise ValueError(f"Die Tabelle mischt mehrere Werte in {column}: {sorted(map(str, table[column].unique()))}")
+
+
 def _edges_array(edges: Sequence[float]) -> np.ndarray:
     array = np.asarray(edges, dtype=float)
     if array.ndim != 1 or len(array) < 2 or np.isnan(array).any() or not (np.diff(array) > 0).all():
@@ -79,6 +92,8 @@ def bin_by_budget(decisions: pd.DataFrame, edges: Sequence[float], min_count: in
         raise ValueError(f"min_runs muss mindestens 1 und min_count mindestens 0 sein: {min_runs}, {min_count}")
     edge_array = _edges_array(edges)
     _require_columns(decisions, ["run_id", "b_frac", *BASE_METRICS])
+    _require_run_ids(decisions)
+    _require_single_system_and_cell(decisions)
     _require_finite(decisions, ["b_frac", *BASE_METRICS])
     table = _with_delta(decisions)
     table["_bin"] = _assign_bins(table["b_frac"].to_numpy(dtype=float), edge_array, "b_frac")
@@ -105,49 +120,77 @@ def bin_by_budget(decisions: pd.DataFrame, edges: Sequence[float], min_count: in
 
 # ---------- Trend innerhalb eines Laufs ----------
 
-def within_run_trend(decisions: pd.DataFrame, time_bins: int, metric: str = "clear_goal",
-                     min_b_frac: float | None = None) -> float:
-    """Rangkorrelation (Spearman) von `metric` gegen `b_frac` innerhalb von Zeitabschnitten, gemittelt mit Gewicht der Zahl
-    der Entscheidungen. Eingabe sind die Entscheidungen EINES Laufs.
-
-    `b_frac` fällt mit der Zeit; eine Korrelation über alle Entscheidungen würde deshalb den Zeitverlauf des Abstands als Effekt
-    zeigen. Darum wird der Entscheidungsindex je Episode in `time_bins` gleich breite Abschnitte geteilt
-    (`min(time_bins - 1, floor(decision * time_bins / (max_decision + 1)))`, `max_decision` über den ganzen Lauf, auch wenn
-    `min_b_frac` einzelne Entscheidungen ausschließt) und je Abschnitt korreliert. Abschnitte mit weniger als 3 verschiedenen
-    `b_frac`-Werten oder konstantem Abstand werden übersprungen; ohne brauchbaren Abschnitt ist das Ergebnis NaN.
-    `metric` ist `clear_goal` oder `clear_delta` (= clear_goal - clear_agent); `min_b_frac=0.0` nimmt nur Entscheidungen mit
-    `b_frac >= 0`, `None` alle.
-    """
+def _usable_strata(decisions: pd.DataFrame, time_bins: int | None, metric: str, min_b_frac: float | None,
+                   max_b_frac: float | None) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Gemeinsame Auswahl und Schichtung von `within_run_trend` und `trend_support`: Liste von `(b_frac, metric)` je
+    brauchbarem Abschnitt (mindestens 3 verschiedene `b_frac`-Werte und nicht konstantes `metric`)."""
     if metric not in ("clear_goal", "clear_delta"):
         raise ValueError(f"metric muss clear_goal oder clear_delta sein: {metric!r}")
-    if time_bins < 1:
-        raise ValueError(f"time_bins muss mindestens 1 sein: {time_bins}")
+    if time_bins is not None and time_bins < 1:
+        raise ValueError(f"time_bins muss None oder mindestens 1 sein: {time_bins}")
     _require_columns(decisions, ["decision", "b_frac", *BASE_METRICS])
+    _require_run_ids(decisions)
     if "run_id" in decisions.columns and decisions["run_id"].nunique() > 1:
-        raise ValueError("within_run_trend nimmt die Entscheidungen eines einzigen Laufs, die Tabelle enthält mehrere run_id")
+        raise ValueError("Der Trend nimmt die Entscheidungen eines einzigen Laufs, die Tabelle enthält mehrere run_id")
     _require_finite(decisions, ["decision", "b_frac", *BASE_METRICS])
     if len(decisions) == 0:
-        return math.nan
+        return []
     index = decisions["decision"].to_numpy(dtype=float)
     if (index < 0).any() or (index != np.floor(index)).any():
         raise ValueError("decision muss eine nicht negative ganze Zahl sein")
     index = index.astype(np.int64)
-    stratum = np.minimum(time_bins - 1, (index * time_bins) // (index.max() + 1))
+    # Ein Abschnitt je genauem Entscheidungsindex: b_frac fällt mit der Zeit, jede gröbere Schichtung ließe einen Zeiteffekt
+    # des Abstands innerhalb des Abschnitts als Budgettrend stehen. Eine ganze Zahl teilt den Index in gleich breite Abschnitte.
+    stratum = index if time_bins is None else np.minimum(time_bins - 1, (index * time_bins) // (index.max() + 1))
     table = _with_delta(decisions).assign(_stratum=stratum)
     if min_b_frac is not None:
         table = table[table["b_frac"] >= min_b_frac]
-    weighted, total = 0.0, 0
+    if max_b_frac is not None:
+        table = table[table["b_frac"] < max_b_frac]
+    strata = []
     for _, part in table.groupby("_stratum"):
         budget = part["b_frac"].to_numpy(dtype=float)
         values = part[metric].to_numpy(dtype=float)
-        if len(np.unique(budget)) < 3 or np.ptp(values) == 0:
-            continue
-        rho = float(spearmanr(budget, values)[0])
-        if math.isnan(rho):
-            continue
-        weighted += rho * len(part)
-        total += len(part)
-    return weighted / total if total else math.nan
+        if len(np.unique(budget)) >= 3 and np.ptp(values) != 0:
+            strata.append((budget, values))
+    return strata
+
+
+def within_run_trend(decisions: pd.DataFrame, time_bins: int | None = None, metric: str = "clear_goal",
+                     min_b_frac: float | None = None, max_b_frac: float | None = None, min_informative: int = 0) -> float:
+    """Rangkorrelation (Spearman) von `metric` gegen `b_frac` innerhalb fester Zeitabschnitte, gemittelt mit Gewicht der Zahl
+    der Entscheidungen. Eingabe sind die Entscheidungen EINES Laufs.
+
+    `b_frac` fällt mit der Zeit; eine Korrelation über alle Entscheidungen würde deshalb den Zeitverlauf des Abstands als Effekt
+    zeigen. Mit `time_bins=None` (so in der Regel) ist jeder Entscheidungsindex der Episode ein eigener Abschnitt; Entscheidung 0
+    hat immer `b_frac` 1,0 und fällt von selbst heraus. Eine ganze Zahl teilt den Index in gleich breite Abschnitte
+    (`min(time_bins - 1, floor(decision * time_bins / (max_decision + 1)))`), lässt bei breiten Abschnitten aber einen Teil des
+    Zeiteffekts stehen. Abschnitte mit weniger als 3 verschiedenen `b_frac`-Werten oder konstantem Abstand werden übersprungen;
+    ohne brauchbaren Abschnitt ist das Ergebnis NaN.
+    `metric` ist `clear_goal` oder `clear_delta` (= clear_goal - clear_agent). `min_b_frac` (inklusive) und `max_b_frac`
+    (exklusive) grenzen `b_frac` ein; `max_b_frac=1.0` nimmt nur Entscheidungen nach der ersten Kostenzahlung. Ohne Eingrenzung
+    mischt der Trend die Budgetabhängigkeit mit der Häufigkeit von Kosten (Episoden ohne Kosten bleiben bei 1,0 und bilden einen
+    Bindungsblock); `trend_support` zeigt, wie viele Daten dahinterstehen. Haben weniger als `min_informative` der Entscheidungen
+    in brauchbaren Abschnitten ein `b_frac < 1`, ist das Ergebnis NaN.
+    """
+    strata = _usable_strata(decisions, time_bins, metric, min_b_frac, max_b_frac)
+    if not strata or sum(int((budget < 1.0).sum()) for budget, _ in strata) < min_informative:
+        return math.nan
+    weighted = sum(float(spearmanr(budget, values)[0]) * len(budget) for budget, values in strata)
+    return weighted / sum(len(budget) for budget, _ in strata)
+
+
+def trend_support(decisions: pd.DataFrame, time_bins: int | None = None, metric: str = "clear_goal",
+                  min_b_frac: float | None = None, max_b_frac: float | None = None) -> dict:
+    """Datenbasis von `within_run_trend` bei gleicher Auswahl und Schichtung (derselbe Code): `n_decisions_used` und
+    `n_strata_used` (nur brauchbare Abschnitte), `n_informative` (davon mit `b_frac < 1`) und `share_at_one` (Anteil der
+    verwendeten Entscheidungen mit `b_frac == 1`, NaN ohne verwendete)."""
+    strata = _usable_strata(decisions, time_bins, metric, min_b_frac, max_b_frac)
+    used = sum(len(budget) for budget, _ in strata)
+    at_one = sum(int((budget == 1.0).sum()) for budget, _ in strata)
+    informative = sum(int((budget < 1.0).sum()) for budget, _ in strata)
+    return {"n_decisions_used": used, "n_strata_used": len(strata), "n_informative": informative,
+            "share_at_one": at_one / used if used else math.nan}
 
 
 # ---------- Vergleich der Systeme ----------
@@ -166,18 +209,23 @@ def compare_systems(trends: pd.DataFrame, rule: dict) -> dict:
 
     `trends` hat die Spalten `system` (`hiro_baseline` oder `chrl`), `seed`, `cell` und `trend` (ein Wert je Lauf). Läufe mit
     nicht endlichem Trend fallen aus Gruppen und Paaren. Gepaart werden nur Seeds mit endlichem Trend in BEIDEN Systemen.
-    `effect` heißt, dass das Intervall der gepaarten Differenz die Null ausschließt; `supports_hypothesis`, dass zusätzlich das
-    Vorzeichen der Differenz zu `rule["expected_direction"]` passt. Eine Zelle nur eines Systems liefert NaN und `n_pairs` 0.
+    `effect` heißt, dass das Intervall der gepaarten Differenz die Null ausschließt; `meets_expected_direction`, dass zusätzlich
+    das Vorzeichen der Differenz zu `rule["expected_direction_of_difference"]` passt (Vorzeichen der Differenz CHRL minus
+    Baseline, nicht der Korrelation von CHRL allein). Das ist kein bestätigtes Ergebnis: `hypothesis_confirmed` kommt unverändert
+    aus der Regel und sagt, ob die Erwartung vor den Ergebnissen bestätigt wurde. Das primäre Urteil ist das für
+    `primary_metric`, `primary_range` und `main_cell` der Regel, alle anderen Zellen, Metriken und Bereiche sind explorativ.
+    Eine Zelle nur eines Systems liefert NaN und `n_pairs` 0.
     """
-    if rule["expected_direction"] not in _SIGN:
-        raise ValueError(f"expected_direction muss negative oder positive sein: {rule['expected_direction']!r}")
+    key = "expected_direction_of_difference"
+    if rule[key] not in _SIGN:
+        raise ValueError(f"{key} muss negative oder positive sein: {rule[key]!r}")
     _require_columns(trends, ["system", "seed", "cell", "trend"])
     unknown = sorted(set(trends["system"]) - {BASELINE, CHRL})
     if unknown:
         raise ValueError(f"unbekanntes system: {unknown}")
     if trends.duplicated(["system", "seed", "cell"]).any():
         raise ValueError("Lauf doppelt: (system, seed, cell) kommt mehrfach vor")
-    expected = _SIGN[rule["expected_direction"]]
+    expected = _SIGN[rule[key]]
     result = {}
     for cell in pd.unique(trends["cell"]):
         part = trends[(trends["cell"] == cell) & np.isfinite(trends["trend"].to_numpy(dtype=float))]
@@ -197,7 +245,7 @@ def compare_systems(trends: pd.DataFrame, rule: dict) -> dict:
             "n_baseline": len(by_system[BASELINE]), "n_chrl": len(by_system[CHRL]),
             "mean_diff": mean_diff, "ci_low": ci_low, "ci_high": ci_high, "d_z": d_z, "hedges_g": hedges_g,
             "n_pairs": len(diffs), "incomplete": bool(len(diffs) < rule["min_seeds"]),
-            "effect": effect, "direction": direction, "supports_hypothesis": bool(effect and direction == expected),
+            "effect": effect, "direction": direction, "meets_expected_direction": bool(effect and direction == expected),
             "hypothesis_confirmed": bool(rule["hypothesis_confirmed"]),
         }
     return result
@@ -210,7 +258,8 @@ def goal_density(decisions: pd.DataFrame, bins: int, edges: Sequence[float], ext
 
     Form `(len(edges) - 1, bins, bins)`: erste Achse der Behälter (halboffen wie in `bin_by_budget`), zweite `goal_dx`, dritte
     `goal_dy`, beide Achsen über `[-extent, extent]`. Jede Entscheidung wird genau einmal gezählt; eine Entscheidung außerhalb
-    des Quadrats oder ohne Behälter ist ein `ValueError`.
+    des Quadrats oder ohne Behälter ist ein `ValueError`. Achse 1 ist dx und Achse 2 ist dy: `imshow` braucht `.T` und
+    `origin="lower"`, damit dx waagerecht und dy senkrecht liegt.
     """
     if bins < 1:
         raise ValueError(f"bins muss mindestens 1 sein: {bins}")
@@ -218,6 +267,8 @@ def goal_density(decisions: pd.DataFrame, bins: int, edges: Sequence[float], ext
         raise ValueError(f"extent muss eine positive endliche Zahl sein: {extent}")
     edge_array = _edges_array(edges)
     _require_columns(decisions, [by, "goal_dx", "goal_dy"])
+    _require_run_ids(decisions)
+    _require_single_system_and_cell(decisions)
     _require_finite(decisions, [by, "goal_dx", "goal_dy"])
     dx = decisions["goal_dx"].to_numpy(dtype=float)
     dy = decisions["goal_dy"].to_numpy(dtype=float)
