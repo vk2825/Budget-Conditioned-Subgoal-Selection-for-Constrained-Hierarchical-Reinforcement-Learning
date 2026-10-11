@@ -382,12 +382,36 @@ def test_cli_skips_a_matching_evaluation_and_exits_with_zero(tmp_path):
     assert "übersprungen" in process.stdout
 
 
-def test_cli_continues_after_a_failing_run_reports_all_and_exits_with_two(tmp_path):
+def test_cli_continues_after_a_failing_run_reports_all_and_exits_with_one(tmp_path):
     good = _write_run(tmp_path / "good")
     _evaluate(good, n_episodes=3)
     broken = _write_run(tmp_path / "broken", model=False)
     process = _cli("--run-dir", str(broken), "--run-dir", str(good), "--n-episodes", "3")
-    assert process.returncode == 2
+    assert process.returncode == 1, process.stderr  # teilweise fehlgeschlagen
     assert "model.pt" in process.stderr and str(broken) in process.stderr
     assert "übersprungen" in process.stdout  # der zweite Lauf wurde trotzdem behandelt
+
+
+def test_cli_aborts_with_two_on_unreadable_arguments(tmp_path):
     assert _cli("--n-episodes", "3").returncode == 2  # --run-dir fehlt: argparse bricht ab
+    assert _cli("--run-dir", str(tmp_path), "--n-episodes", "drei").returncode == 2
+
+
+def test_cli_runs_torch_with_one_thread(monkeypatch):
+    # mehrere Bewertungsprozesse laufen parallel auf dem Rechenserver, je mit einem Thread wie das Training
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("evaluate_run_script", SCRIPT)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)  # ohne __main__: main() läuft nicht
+    monkeypatch.setattr(script, "evaluate_all", lambda args: [])  # nichts bewerten, nur den Ablauf von main() prüfen
+    before = torch.get_num_threads()
+    torch.set_num_threads(3)
+    monkeypatch.setattr(sys, "argv", ["evaluate_run.py", "--run-dir", "x"])
+    try:
+        with pytest.raises(SystemExit) as stop:
+            script.main()
+        assert stop.value.code == 0 and torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(before)

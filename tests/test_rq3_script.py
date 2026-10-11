@@ -327,6 +327,17 @@ def test_a_missing_runs_directory_aborts(tmp_path):
     assert process.returncode == 2 and "Traceback" in process.stderr
 
 
+def test_a_main_cell_that_is_not_in_the_matrix_aborts_before_any_computation(tmp_path):
+    write_sweep(tmp_path / "runs")
+    out = tmp_path / "out"
+    rule = write_rule(tmp_path / "bad_cell.yaml", main_cell={"budget": 99, "episode_len": 1000})
+    process = run_script(tmp_path, tmp_path / "runs", out, "--allow-incomplete", rule=rule)
+    assert process.returncode == 2 and "Traceback" in process.stderr
+    assert "main_cell" in process.stderr and "nicht in der Matrix" in process.stderr
+    assert "Läufe:" not in process.stdout
+    assert not out.exists() or names(out) == []
+
+
 def test_a_primary_choice_that_is_not_in_the_rule_aborts(tmp_path):
     write_sweep(tmp_path / "runs")
     rule = write_rule(tmp_path / "bad.yaml", primary_range="gibt_es_nicht")
@@ -344,7 +355,9 @@ def test_nan_trends_carry_the_reason_and_are_counted_on_stdout(tmp_path):
     write_sweep(tmp_path / "runs", drains=lambda spec: drains.get(spec.run_id))
     rule = write_rule(tmp_path / "rule100.yaml", min_informative=100)
     process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out", rule=rule)
-    assert process.returncode == 0, process.stderr
+    # alle Läufe gültig, aber das primäre Urteil beruht auf 3 statt 5 Paaren: unvollständig, Exit-Code 1
+    assert process.returncode == 1, process.stderr
+    assert run_script(tmp_path, tmp_path / "runs", tmp_path / "out2", "--allow-incomplete", rule=rule).returncode == 0
     trends = pd.read_csv(tmp_path / "out" / "rq3_trends.csv", keep_default_na=False)
     row = lambda run, metric="clear_goal", rng="all": trends[(trends["run_id"] == f"chrl_{CELL}_{run}") & (trends["metric"] == metric)
                                                               & (trends["range"] == rng)].iloc[0]

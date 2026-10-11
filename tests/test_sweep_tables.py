@@ -621,14 +621,21 @@ def test_unreadable_rule_or_matrix_or_no_run_directory_aborts_with_a_traceback(t
     assert process.returncode == 2
 
 
-def test_an_abort_after_the_tables_are_computed_leaves_no_output_files(tmp_path):
+@pytest.mark.parametrize("key,value", [
+    ("rq1_cell", {"budget": 99, "episode_len": 1000}),
+    ("rq2_budget_cells", [{"budget": 10, "episode_len": 1000}, {"budget": 99, "episode_len": 1000}]),
+    ("rq2_length_cells", [{"budget": 25, "episode_len": 500}, {"budget": 25, "episode_len": 3000}]),
+])
+def test_a_cell_of_the_rule_that_is_not_in_the_matrix_aborts_before_writing(tmp_path, key, value):
     runs = tmp_path / "runs"
     _write_all(runs)
     rule = tmp_path / "rule.yaml"
-    rule.write_text(yaml.safe_dump({**RULE, "rq1_cell": {"budget": 99, "episode_len": 1000}}), encoding="utf-8")  # nicht in der Matrix
+    rule.write_text(yaml.safe_dump({**RULE, key: value}), encoding="utf-8")
     process, out = _run(tmp_path, runs, rule=rule)
     assert process.returncode == 2 and "Traceback" in process.stderr
+    assert key in process.stderr and "nicht in der Matrix" in process.stderr
     assert not any((out / name).exists() for name in ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv"))
+    assert "Läufe:" not in process.stdout  # vor jeder Rechnung abgebrochen
 
 
 def test_a_failing_deletion_of_an_old_output_file_is_an_abort_with_exit_code_two(tmp_path):

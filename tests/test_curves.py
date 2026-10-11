@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 import chrl.analysis.curves as curves_module  # noqa: E402
 from chrl.analysis.curves import cell_bands, curve_band, load_group_curves, plot_cell  # noqa: E402
+from chrl.launch.matrix import expand_matrix  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "plot_curves.py"
@@ -43,17 +46,45 @@ def _write_progress(runs_dir: Path, run_id: str, steps=STEPS, offset=0.0, crlf=F
     (run / "progress.csv").write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("utf-8"))
 
 
+def _write_evaluation(runs_dir: Path, run_id: str):
+    """Bewertung wie von chrl.eval.run, passend zu configs/sweep_analysis.yaml: der Lauf gilt für load_sweep als `ok`."""
+    spec = next(s for s in expand_matrix(MATRIX) if s.run_id == run_id)
+    run = runs_dir / run_id
+    model = f"Modell {run_id}".encode("utf-8")
+    (run / "model.pt").write_bytes(model)
+    tables = {"episodes": b"episode,ret\r\n0,1.0\r\n", "decisions": b"episode,decision\r\n0,0\r\n0,1\r\n"}
+    for prefix, data in tables.items():
+        (run / f"eval_{prefix}.csv").write_bytes(data)
+    content = {"mean_return": 1.0, "mean_cost": 2.0, "satisfaction_rate": 0.5, "n_episodes": 100, "seed_base": 1_000_000,
+               "k": 25, "goal_scale": 0.75, "use_budget": spec.system == "chrl", "model_total_steps": int(STEPS[-1]),
+               "model_sha256": hashlib.sha256(model).hexdigest(), "episode_len": spec.episode_len, "budget": spec.budget,
+               "env_id": "SafetyPointGoal1-v0", "eval_version": 1, "config_hash": "c0ffee", "hiro_config_hash": "beef01",
+               "git_commit": "0123abc", "git_dirty": False, "algo": spec.system, "episodes_rows": 1, "decisions_rows": 2,
+               "episodes_sha256": hashlib.sha256(tables["episodes"]).hexdigest(),
+               "decisions_sha256": hashlib.sha256(tables["decisions"]).hexdigest()}
+    (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
+    (run / "summary.json").write_text(json.dumps({"total_steps": int(STEPS[-1])}), encoding="utf-8")
+
+
 def _write_cell(runs_dir: Path, budget=25, episode_len=1000, skip=(), systems=("hiro_baseline", "chrl"), seeds=(0, 1, 2),
                 **over):
+    """Läufe einer Zelle mit `progress.csv` und gültiger Bewertung (für das Skript, das die Läufe mit load_sweep wählt)."""
     for system in systems:
         for seed in seeds:
             run_id = f"{system}_B{budget:g}_T{episode_len}_s{seed}"
             if run_id not in skip:
                 _write_progress(runs_dir, run_id, offset=seed + (5.0 if system == "chrl" else 0.0), **over)
+                _write_evaluation(runs_dir, run_id)
 
 
-def _bands(runs_dir: Path, budget=25, episode_len=1000, columns=(RET, COST, MULT), n_boot=200):
-    return cell_bands(runs_dir, MATRIX, budget, episode_len, columns, n_boot, 0)
+def _with_progress(runs_dir: Path) -> list[str]:
+    return [s.run_id for s in expand_matrix(MATRIX) if (runs_dir / s.run_id / "progress.csv").is_file()]
+
+
+def _bands(runs_dir: Path, budget=25, episode_len=1000, columns=(RET, COST, MULT), n_boot=200, run_ids=None):
+    """Bänder einer Zelle; ohne `run_ids` zählen alle Läufe mit `progress.csv` als gültig."""
+    run_ids = _with_progress(runs_dir) if run_ids is None else run_ids
+    return cell_bands(runs_dir, MATRIX, budget, episode_len, run_ids, columns, n_boot, 0)
 
 
 # ---------- curve_band ----------
@@ -217,6 +248,24 @@ def test_a_cell_that_is_not_in_the_matrix_is_an_error(tmp_path):
         _bands(tmp_path, budget=99, episode_len=1000)
 
 
+def test_only_the_given_runs_enter_the_bands_even_if_others_have_a_progress_file(tmp_path):
+    _write_cell(tmp_path)
+    chosen = [i for i in _with_progress(tmp_path) if i != "chrl_B25_T1000_s2"]  # s2 hat progress.csv, ist aber nicht gültig
+    with pytest.warns(UserWarning, match="chrl_B25_T1000_s2"):
+        bands = _bands(tmp_path, run_ids=chosen)
+    counts = bands.groupby("system")["n_runs"].unique()
+    assert counts["chrl"].tolist() == [2] and counts["hiro_baseline"].tolist() == [3]
+    chrl_ret = bands[(bands["system"] == "chrl") & (bands["column"] == RET)]
+    assert chrl_ret["mean"].iloc[0] == pytest.approx(5.0 + 0.5)  # Mittel der Seeds 0 und 1, ohne Seed 2
+
+
+def test_a_given_run_without_a_progress_file_is_an_error(tmp_path):
+    _write_cell(tmp_path)
+    (tmp_path / "chrl_B25_T1000_s1" / "progress.csv").unlink()
+    with pytest.raises(ValueError, match="chrl_B25_T1000_s1"):
+        _bands(tmp_path, run_ids=[s.run_id for s in expand_matrix(MATRIX)])
+
+
 def test_a_broken_run_in_a_cell_is_an_error(tmp_path):
     _write_cell(tmp_path)
     _write_progress(tmp_path, "chrl_B25_T1000_s1", steps=STEPS[:-3], offset=6.0)
@@ -311,14 +360,43 @@ def test_the_script_writes_one_png_per_cell_and_the_bands_csv(tmp_path):
     assert set(zip(table["budget"], table["episode_len"])) == {(25.0, 1000), (10.0, 500)}
 
 
-def test_the_script_with_missing_runs_warns_and_exits_zero(tmp_path):
+def test_the_script_with_missing_runs_lists_them_and_exits_one_unless_allowed(tmp_path):
     runs, out = tmp_path / "runs", tmp_path / "out"
     _write_cell(runs, 25, 1000, skip=("chrl_B25_T1000_s0",))
     process = _run_script(runs, out)  # Zelle B10/T500 hat gar keine Läufe
-    assert process.returncode == 0, process.stderr
-    assert "chrl_B25_T1000_s0" in process.stderr and "B = 10" in process.stderr
+    assert process.returncode == 1, process.stderr
+    assert "chrl_B25_T1000_s0: missing" in process.stdout and "hiro_baseline_B10_T500_s0: missing" in process.stdout
+    assert "B = 10" in process.stderr  # die Zelle ohne gültigen Lauf wird mit Warnung übersprungen
     assert (out / "curves_B25_T1000.png").is_file() and not (out / "curves_B10_T500.png").exists()
     assert set(pd.read_csv(out / "curves_bands.csv")["budget"]) == {25.0}
+    allowed = _run_script(runs, tmp_path / "out2", extra=("--allow-incomplete",))
+    assert allowed.returncode == 0, allowed.stderr
+    assert "chrl_B25_T1000_s0: missing" in allowed.stdout
+
+
+def test_the_script_leaves_out_a_run_that_is_not_ok_although_it_has_a_progress_file(tmp_path):
+    runs, out = tmp_path / "runs", tmp_path / "out"
+    _write_cell(runs, 25, 1000)
+    _write_cell(runs, 10, 500)
+    (runs / "chrl_B25_T1000_s2" / "model.pt").write_bytes(b"neu trainiert")  # Bewertung gehört zu einem alten Modell
+    process = _run_script(runs, out)
+    assert process.returncode == 1, process.stderr
+    assert "chrl_B25_T1000_s2: stale" in process.stdout
+    bands = pd.read_csv(out / "curves_bands.csv")
+    cell = bands[(bands["budget"] == 25.0) & (bands["system"] == "chrl")]
+    assert set(cell["n_runs"]) == {2}
+
+
+def test_the_script_uses_the_given_sweep_rule(tmp_path):
+    runs, out = tmp_path / "runs", tmp_path / "out"
+    _write_cell(runs, 25, 1000)
+    _write_cell(runs, 10, 500)
+    rule = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))
+    rule_file = tmp_path / "rule.yaml"
+    rule_file.write_text(yaml.safe_dump({**rule, "n_episodes": 50}), encoding="utf-8")  # passt zu keinem Lauf
+    process = _run_script(runs, out, extra=("--sweep-rule", str(rule_file)))
+    assert process.returncode == 2 and "Traceback" in process.stderr  # kein gültiger Lauf: nichts zu zeichnen
+    assert "mismatch" in process.stdout and not (out / "curves_bands.csv").exists()
 
 
 def test_the_script_removes_old_outputs_and_leaves_no_partial_output_after_an_abort(tmp_path):

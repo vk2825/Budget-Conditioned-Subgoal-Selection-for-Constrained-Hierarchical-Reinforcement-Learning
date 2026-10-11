@@ -3,12 +3,13 @@
 Gelesen wird die `progress.csv` je Lauf (eine Zeile je Epoche). Die Schrittachse kommt aus `TotalEnvSteps` und muss für alle
 Läufe einer Gruppe und für beide Systeme einer Zelle gleich sein, sonst ist das ein Fehler (es wird nie interpoliert). Das
 Band entsteht wie in `validation_curves.compare_curves`: die Läufe werden neu gezogen, mit denselben Indizes in allen
-Epochen, damit die zeitliche Abhängigkeit innerhalb eines Laufs erhalten bleibt. Fehlende Läufe (keine `progress.csv`) sind
-kein Fehler: es zählen die vorhandenen, `n_runs` weist die Zahl aus und eine Warnung nennt die fehlenden Läufe. Eine
-vorhandene, aber unbrauchbare `progress.csv` (Spalte fehlt, Werte nicht endlich, andere Epochenzahl) bricht dagegen ab.
+Epochen, damit die zeitliche Abhängigkeit innerhalb eines Laufs erhalten bleibt. Welche Läufe zählen, gibt der Aufrufer vor
+(`cell_bands(..., run_ids)`, im Skript die gültigen Läufe nach `sweep_tables.load_sweep`); nicht gewählte Läufe fehlen,
+`n_runs` weist die Zahl aus und eine Warnung nennt sie. Eine unbrauchbare `progress.csv` eines gewählten Laufs (fehlt,
+Spalte fehlt, Werte nicht endlich, andere Epochenzahl) bricht dagegen ab.
 """
 import warnings
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -85,34 +86,39 @@ def _empty_bands() -> pd.DataFrame:
     return pd.DataFrame({name: pd.Series(dtype=object if name in ("system", "column") else float) for name in BAND_COLUMNS})
 
 
-def cell_bands(runs_dir: Path, matrix: dict, budget: float, episode_len: int, columns: Sequence[str] = DEFAULT_COLUMNS,
-               n_boot: int = 10_000, seed: int = 0) -> pd.DataFrame:
+def cell_bands(runs_dir: Path, matrix: dict, budget: float, episode_len: int, run_ids: Collection[str],
+               columns: Sequence[str] = DEFAULT_COLUMNS, n_boot: int = 10_000, seed: int = 0) -> pd.DataFrame:
     """Bänder aller Spalten und Systeme einer Zelle im Langformat (`BAND_COLUMNS`).
 
-    Ein System ohne Läufe fehlt in der Tabelle, eine Zelle ohne Läufe ergibt eine leere Tabelle; beides mit Warnung.
-    Die Schrittachse muss für beide Systeme gleich sein.
+    Es zählen nur die Läufe der Zelle, die in `run_ids` stehen (der Aufrufer wählt sie, z. B. die Läufe mit Status `ok`
+    nach `sweep_tables.load_sweep`); eine `progress.csv` allein macht einen Lauf nicht gültig. Fehlt einem gewählten Lauf
+    die `progress.csv`, ist das ein Fehler. Ein System ohne gewählte Läufe fehlt in der Tabelle, eine Zelle ohne gewählte
+    Läufe ergibt eine leere Tabelle; beides mit Warnung. Die Schrittachse muss für beide Systeme gleich sein.
     """
     cell = f"Zelle B = {budget:g}, T = {episode_len}"
     specs = [run for run in expand_matrix(matrix) if run.budget == float(budget) and run.episode_len == int(episode_len)]
     if not specs:
         raise ValueError(f"{cell} steht nicht in der Matrix")
+    chosen = set(run_ids)
     ids: dict[str, list[str]] = {}
     for spec in specs:
         ids.setdefault(spec.system, []).append(spec.run_id)
-    present = {system: [i for i in run_ids if (Path(runs_dir) / i / "progress.csv").is_file()]
-               for system, run_ids in ids.items()}
+    present = {system: [i for i in system_ids if i in chosen] for system, system_ids in ids.items()}
+    without = [i for system_ids in present.values() for i in system_ids if not (Path(runs_dir) / i / "progress.csv").is_file()]
+    if without:
+        raise ValueError(f"{cell}: progress.csv fehlt bei gültigen Läufen: {', '.join(without)}")
     if not any(present.values()):
         warnings.warn(f"{cell}: keine Läufe, die Zelle wird übersprungen", UserWarning, stacklevel=2)
         return _empty_bands()
-    for system, run_ids in ids.items():
-        missing = [i for i in run_ids if i not in present[system]]
+    for system, system_ids in ids.items():
+        missing = [i for i in system_ids if i not in present[system]]
         if not present[system]:
             warnings.warn(f"{cell}: System {system} hat keine Läufe und fehlt in der Abbildung", UserWarning, stacklevel=2)
         elif missing:
-            warnings.warn(f"{cell}: System {system} nutzt {len(present[system])} von {len(run_ids)} Läufen, es fehlen "
+            warnings.warn(f"{cell}: System {system} nutzt {len(present[system])} von {len(system_ids)} Läufen, es fehlen "
                           f"{', '.join(missing)}", UserWarning, stacklevel=2)
     frames, axis, axis_system = [], None, ""
-    for system, run_ids in ids.items():
+    for system in ids:
         if not present[system]:
             continue
         for column in columns:

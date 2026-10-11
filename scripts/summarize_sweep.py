@@ -5,8 +5,10 @@ Liest `eval_summary.json` aller Läufe der Matrix aus `--runs-dir` und schreibt 
 `sweep_paired.csv` (je Zelle Differenz CHRL minus Baseline mit Effektgröße). Nicht vorhandene Werte (NaN) stehen als
 leeres CSV-Feld.
 
-Exit-Code 0: alle Läufe gültig und keine unvollständige Zelle (bzw. mit `--allow-incomplete` immer). 1: unvollständig
-oder Läufe nicht gültig. 2: Abbruch (Regel oder Matrix unlesbar, kein einziger Laufordner), Traceback auf stderr.
+Exit-Code 0: vollständig (alle Läufe gültig, keine unvollständige Zelle; mit `--allow-incomplete` auch sonst).
+Exit-Code 1: unvollständig oder teilweise fehlgeschlagen (Läufe nicht gültig oder Zellen mit zu wenigen Seeds).
+Exit-Code 2: Abbruch (Regel oder Matrix unlesbar, eine Zelle der Regel steht nicht in der Matrix, kein einziger
+Laufordner), Traceback auf stderr; es bleibt keine Ausgabedatei zurück.
 """
 import argparse
 import sys
@@ -59,10 +61,22 @@ def _remove_outputs(out_dir: Path) -> None:
         (out_dir / name).unlink(missing_ok=True)
 
 
+def _check_rule_cells(rule: dict, matrix: dict) -> None:
+    """Jede Zelle der Fragestellungen (`rq1_cell`, `rq2_budget_cells`, `rq2_length_cells`) muss in der Matrix stehen."""
+    cells = {(float(c["budget"]), int(c["episode_len"])) for c in matrix["cells"]}
+    named = [("rq1_cell", rule["rq1_cell"])] + [(key, cell) for key in ("rq2_budget_cells", "rq2_length_cells")
+                                                 for cell in rule[key]]
+    wrong = [f"{key} B={cell['budget']} T={cell['episode_len']}" for key, cell in named
+             if (float(cell["budget"]), int(cell["episode_len"])) not in cells]
+    if wrong:
+        raise ValueError(f"Zellen der Regel stehen nicht in der Matrix: {'; '.join(wrong)}")
+
+
 def summarize(args: argparse.Namespace) -> int:
     _remove_outputs(args.out_dir)  # schlägt das fehl (z. B. Datei in Excel offen), ist das ein Abbruch mit Exit-Code 2
     rule = yaml.safe_load(args.rule.read_text(encoding="utf-8"))
     matrix = yaml.safe_load(args.matrix.read_text(encoding="utf-8"))
+    _check_rule_cells(rule, matrix)  # vor jeder Rechnung: sonst bricht die Ausgabe erst nach dem Schreiben ab
     if not args.runs_dir.is_dir():
         raise FileNotFoundError(f"{args.runs_dir} ist kein Ordner")
     runs = load_sweep(args.runs_dir, matrix, rule)

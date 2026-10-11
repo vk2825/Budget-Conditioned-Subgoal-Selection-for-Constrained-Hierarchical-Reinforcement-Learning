@@ -11,9 +11,13 @@ Status und Grund aufgelistet und macht das Ergebnis unvollständig. Geschrieben 
 - `rq3_density.csv`: die 2D-Verteilung der Subziele (Langformat, 20 Felder je Achse),
 - `rq3_clearance_<Zelle>.png` und `rq3_density_<Zelle>.png` je Zelle.
 
-Exit-Code 0: alle Läufe gültig (bzw. mit `--allow-incomplete` immer). 1: Läufe nicht gültig. 2: Abbruch (Datei unlesbar, Läufe
-einer Zelle mit verschiedenem `goal_scale`, Entscheidungstabelle besteht die Prüfungen der Bibliothek nicht), Traceback auf
-stderr; es bleibt keine Ausgabedatei zurück. Alte Ausgaben werden zuerst gelöscht.
+Exit-Code 0: vollständig (alle Läufe gültig und das primäre Urteil vorhanden und vollständig; mit `--allow-incomplete`
+auch sonst).
+Exit-Code 1: unvollständig oder teilweise fehlgeschlagen (Läufe nicht gültig, primäres Urteil fehlt oder beruht auf weniger
+gepaarten Seeds als `min_seeds`).
+Exit-Code 2: Abbruch (Datei unlesbar, `main_cell` steht nicht in der Matrix, kein gültiger Lauf, Läufe einer Zelle mit
+verschiedenem `goal_scale`, Entscheidungstabelle besteht die Prüfungen der Bibliothek nicht), Traceback auf stderr; es
+bleibt keine Ausgabedatei zurück. Alte Ausgaben werden zuerst gelöscht.
 """
 import argparse
 import json
@@ -186,6 +190,11 @@ def analyze(args: argparse.Namespace) -> int:
         raise ValueError(f"primary_metric {rule['primary_metric']!r} steht nicht in metrics {rule['metrics']}")
     if rule["primary_range"] not in rule["trend_ranges"]:
         raise ValueError(f"primary_range {rule['primary_range']!r} steht nicht in trend_ranges {list(rule['trend_ranges'])}")
+    main = rule["main_cell"]
+    if (float(main["budget"]), int(main["episode_len"])) not in {(float(c["budget"]), int(c["episode_len"]))
+                                                                  for c in matrix["cells"]}:
+        raise ValueError(f"main_cell B={main['budget']} T={main['episode_len']} der Regel steht nicht in der Matrix "
+                         f"{args.matrix}: ohne diese Zelle gibt es kein primäres Urteil")
     if not args.runs_dir.is_dir():
         raise FileNotFoundError(f"{args.runs_dir} ist kein Ordner")
     runs = load_sweep(args.runs_dir, matrix, sweep_rule)
@@ -211,7 +220,6 @@ def analyze(args: argparse.Namespace) -> int:
             part = trends[(trends["metric"] == metric) & (trends["range"] == range_name)]
             comparison[metric][range_name] = compare_systems(part[["system", "seed", "cell", "trend"]], rule)
 
-    main = rule["main_cell"]
     main_cell = cell_label(main["budget"], main["episode_len"])
     primary_trends = trends[(trends["metric"] == rule["primary_metric"]) & (trends["range"] == rule["primary_range"])]
     share = {system: {cell: _mean_or_nan(group["share_at_one"]) for cell, group in part.groupby("cell", sort=False)}
@@ -279,7 +287,8 @@ def analyze(args: argparse.Namespace) -> int:
     for name, figure in figures:
         figure.savefig(args.out_dir / name, dpi=150)
     _print_summary(runs, incomplete, trends, result, rule)
-    return 0 if incomplete.empty or args.allow_incomplete else 1
+    complete = incomplete.empty and primary_result is not None and not primary_result["incomplete"]
+    return 0 if complete or args.allow_incomplete else 1
 
 
 def _mean_or_nan(values: pd.Series) -> float:

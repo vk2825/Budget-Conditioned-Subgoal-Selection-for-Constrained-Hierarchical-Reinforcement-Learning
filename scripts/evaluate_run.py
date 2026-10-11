@@ -1,10 +1,17 @@
 """Fertige Läufe bewerten: deterministische Episoden mit dem gespeicherten Modell, Ergebnis als eval_*-Dateien im Laufordner.
 
-Schreibt `eval_episodes.csv`, `eval_decisions.csv` und `eval_summary.json`. Eine vorhandene Bewertung mit gleicher
-Episodenzahl, gleichem Seed und gleichem Modell wird übersprungen (`--force` rechnet trotzdem neu). Umgebung, Budget und
-Episodenlänge kommen aus der `summary.json` des Laufs.
+Schreibt `eval_episodes.csv`, `eval_decisions.csv` und `eval_summary.json`. Eine vorhandene Bewertung, die noch gilt
+(gleiche Episodenzahl, gleicher Seed, gleiches Modell, gleiche Version der Bewertung, unveränderte Tabellen und
+`summary.json`), wird übersprungen (`--force` rechnet trotzdem neu). Umgebung, Budget und Episodenlänge kommen aus der
+`summary.json` des Laufs.
 
-Exit-Code 0: alle Läufe bewertet oder übersprungen. 2: Abbruch bei mindestens einem Lauf (die anderen werden trotzdem bewertet).
+torch rechnet mit einem Thread (wie die Trainingsprozesse): Auf dem Rechenserver können mehrere Prozesse mit getrennten
+Listen von `--run-dir` parallel laufen.
+
+Exit-Code 0: vollständig (alle angegebenen Läufe bewertet oder übersprungen).
+Exit-Code 1: unvollständig oder teilweise fehlgeschlagen (mindestens ein Lauf fehlgeschlagen, auch wenn es alle sind; die
+anderen werden trotzdem bewertet).
+Exit-Code 2: Abbruch (Argumente unlesbar, nichts konnte gestartet werden), Traceback bzw. Meldung auf stderr.
 """
 import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
 import argparse
@@ -43,7 +50,8 @@ def main() -> None:
     p.add_argument("--n-episodes", type=int, default=100)
     p.add_argument("--seed-base", type=int, default=1_000_000, help="Episode i startet mit dem Reset-Seed seed_base + i")
     p.add_argument("--force", action="store_true", help="auch dann neu rechnen, wenn eine passende Bewertung vorhanden ist")
-    args = p.parse_args()
+    args = p.parse_args()  # unlesbare Argumente: argparse beendet mit Exit-Code 2
+    torch.set_num_threads(1)
     try:
         failed = evaluate_all(args)
     except Exception:
@@ -51,7 +59,7 @@ def main() -> None:
         sys.exit(2)
     if failed:
         print("Nicht bewertet: " + ", ".join(str(run_dir) for run_dir in failed), file=sys.stderr)
-        sys.exit(2)
+        sys.exit(1)
     sys.exit(0)
 
 
