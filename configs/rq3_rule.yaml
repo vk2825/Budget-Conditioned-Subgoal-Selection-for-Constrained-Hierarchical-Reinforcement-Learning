@@ -1,0 +1,20 @@
+# Festgelegte Regel für die RQ3-Auswertung (Abstand der Subziele zu den Hazards in Abhängigkeit vom Restbudget).
+# Wird vor den Ergebnissen committet. Alle Werte sind Vorschläge und an echten Daten NICHT gemessen.
+edges: [-.inf, 0.0, 0.25, 0.5, 0.75, .inf]   # Behälterkanten von b_frac = b_t / B, je [lo, hi); unter 0 ist das Budget überschritten
+min_count: 50                 # Behälter mit weniger Entscheidungen insgesamt bekommen NaN statt Mittel und Intervall
+min_runs: 3                   # ... ebenso Behälter, in denen weniger Läufe (Seeds) mindestens eine Entscheidung haben
+time_bins: 4                  # gleich breite Zeitabschnitte (Entscheidungsindex) je Episode für den Trend innerhalb eines Laufs
+metrics: [clear_goal, clear_delta]   # Abstand des Subziels zum Hazard-Rand und Differenz zum Abstand des Agenten (clear_goal - clear_agent)
+trend_ranges:                 # Bereiche von b_frac für den Trend: alle Entscheidungen bzw. nur b_frac >= 0
+  all: null
+  nonnegative: 0.0
+alpha: 0.05
+n_boot: 10000
+bootstrap_seed: 0
+min_seeds: 5                  # weniger gepaarte Seeds je Zelle gelten als unvollständig
+# Erwartung aus der Fragestellung: kleineres Restbudget, größerer Abstand der Subziele zu den Hazards, also eine negative
+# Korrelation des Abstands mit b_frac. Vanessa hat sie noch NICHT gegen das Exposé bestätigt. `hypothesis_confirmed` bleibt
+# false, bis sie bestätigt ist, und zwar bevor Ergebnisse angesehen werden.
+expected_direction: negative
+hypothesis_confirmed: false
+main_cell: {budget: 25, episode_len: 1000}

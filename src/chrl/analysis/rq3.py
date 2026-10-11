@@ -1,0 +1,234 @@
+"""RQ3: Abstand der Subziele zu den Hazards in Abhängigkeit vom Restbudget.
+
+Eingabe sind die Entscheidungstabellen der Bewertung (`eval_decisions.csv` je Lauf, hier zu einer Tabelle mit der Spalte
+`run_id` verbunden). Analyseeinheit ist der Lauf (= Seed): Entscheidungen derselben Episode und desselben Laufs sind
+abhängig, deshalb wird zuerst je Lauf gemittelt und nur über Läufe gestreut (Bootstrap), nie über Entscheidungen.
+
+`bin_by_budget` gibt Mittel und Intervall je Behälter von `b_frac`, `within_run_trend` die Rangkorrelation innerhalb von
+Zeitabschnitten eines Laufs (damit der Zeitverlauf kein Effekt wird), `compare_systems` die seed-gepaarte Differenz CHRL minus
+Baseline und `goal_density` die 2D-Verteilung der Subziele im Agentenkoordinatensystem je Behälter.
+"""
+import math
+from collections.abc import Sequence
+
+import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr
+
+from chrl.analysis.metrics import bootstrap_ci
+from chrl.analysis.sweep_tables import BASELINE, CHRL, effect_sizes
+
+BASE_METRICS = ("clear_goal", "clear_agent")
+METRICS = (*BASE_METRICS, "clear_delta")  # clear_delta = clear_goal - clear_agent
+_SIGN = {"negative": -1, "positive": 1}
+
+
+# ---------- Hilfen ----------
+
+def _require_columns(table: pd.DataFrame, columns: Sequence[str]) -> None:
+    missing = [c for c in columns if c not in table.columns]
+    if missing:
+        raise ValueError(f"Spalte fehlt: {', '.join(missing)}")
+
+
+def _require_finite(table: pd.DataFrame, columns: Sequence[str]) -> None:
+    for column in columns:
+        values = table[column].to_numpy(dtype=float)
+        if not np.isfinite(values).all():
+            raise ValueError(f"{column} enthält nicht endliche Werte (NaN oder inf), z. B. {values[~np.isfinite(values)][0]}")
+
+
+def _edges_array(edges: Sequence[float]) -> np.ndarray:
+    array = np.asarray(edges, dtype=float)
+    if array.ndim != 1 or len(array) < 2 or np.isnan(array).any() or not (np.diff(array) > 0).all():
+        raise ValueError(f"edges müssen eine streng aufsteigende Folge aus mindestens 2 Werten sein: {list(edges)}")
+    return array
+
+
+def _assign_bins(values: np.ndarray, edges: np.ndarray, name: str) -> np.ndarray:
+    """Behälterindex je Wert, Behälter i ist [edges[i], edges[i + 1]); ein Wert ohne Behälter ist ein Fehler."""
+    index = np.searchsorted(edges, values, side="right") - 1
+    outside = (index < 0) | (index >= len(edges) - 1)
+    if outside.any():
+        raise ValueError(f"{int(outside.sum())} Entscheidungen ({name}, z. B. {values[outside][0]:g}) liegen in keinem Behälter "
+                         f"von {edges.tolist()}")
+    return index
+
+
+def _fmt(value: float) -> str:
+    return "-inf" if value == -math.inf else "inf" if value == math.inf else f"{value:g}"
+
+
+def _with_delta(table: pd.DataFrame) -> pd.DataFrame:
+    return table.assign(clear_delta=table["clear_goal"].to_numpy(dtype=float) - table["clear_agent"].to_numpy(dtype=float))
+
+
+# ---------- Behälter von b_frac ----------
+
+def bin_by_budget(decisions: pd.DataFrame, edges: Sequence[float], min_count: int, min_runs: int = 3, n_boot: int = 10_000,
+                  alpha: float = 0.05, seed: int = 0) -> pd.DataFrame:
+    """Je Behälter `[lo, hi)` von `b_frac` Mittel und Bootstrap-Intervall von `clear_goal`, `clear_agent` und `clear_delta`.
+
+    Zuerst wird je Lauf (`run_id`) über dessen Entscheidungen im Behälter gemittelt, dann über die Läufe; das Intervall ist
+    ein Bootstrap über die Laufmittel. Hat ein Behälter insgesamt weniger als `min_count` Entscheidungen oder haben weniger als
+    `min_runs` Läufe mindestens eine Entscheidung darin, sind alle Mittel und Intervalle NaN (die Zahlen `n_decisions` und
+    `n_runs` stehen trotzdem da); mit weniger als 2 Läufen ist das Intervall NaN. Leere Behälter erscheinen mit 0 und NaN.
+    Eine Entscheidung ohne Behälter oder ein nicht endlicher Wert ist ein `ValueError`.
+    """
+    if min_runs < 1 or min_count < 0:
+        raise ValueError(f"min_runs muss mindestens 1 und min_count mindestens 0 sein: {min_runs}, {min_count}")
+    edge_array = _edges_array(edges)
+    _require_columns(decisions, ["run_id", "b_frac", *BASE_METRICS])
+    _require_finite(decisions, ["b_frac", *BASE_METRICS])
+    table = _with_delta(decisions)
+    table["_bin"] = _assign_bins(table["b_frac"].to_numpy(dtype=float), edge_array, "b_frac")
+    columns = ["bin", "lo", "hi", "n_decisions", "n_runs"]
+    columns += [f"{metric}_{part}" for metric in METRICS for part in ("mean", "ci_low", "ci_high")]
+    rows = []
+    for index in range(len(edge_array) - 1):
+        lo, hi = float(edge_array[index]), float(edge_array[index + 1])
+        members = table[table["_bin"] == index]
+        run_means = members.groupby("run_id")[list(METRICS)].mean()
+        row = {"bin": f"[{_fmt(lo)}, {_fmt(hi)})", "lo": lo, "hi": hi, "n_decisions": len(members), "n_runs": len(run_means)}
+        usable = len(members) >= min_count and len(run_means) >= min_runs and len(run_means) > 0
+        for metric in METRICS:
+            mean = ci_low = ci_high = math.nan
+            if usable:
+                values = run_means[metric].to_numpy(dtype=float)
+                mean = float(values.mean())
+                if len(values) >= 2:
+                    ci_low, ci_high = bootstrap_ci(values, n_boot, alpha, seed)
+            row.update({f"{metric}_mean": mean, f"{metric}_ci_low": ci_low, f"{metric}_ci_high": ci_high})
+        rows.append(row)
+    return pd.DataFrame(rows, columns=columns)
+
+
+# ---------- Trend innerhalb eines Laufs ----------
+
+def within_run_trend(decisions: pd.DataFrame, time_bins: int, metric: str = "clear_goal",
+                     min_b_frac: float | None = None) -> float:
+    """Rangkorrelation (Spearman) von `metric` gegen `b_frac` innerhalb von Zeitabschnitten, gemittelt mit Gewicht der Zahl
+    der Entscheidungen. Eingabe sind die Entscheidungen EINES Laufs.
+
+    `b_frac` fällt mit der Zeit; eine Korrelation über alle Entscheidungen würde deshalb den Zeitverlauf des Abstands als Effekt
+    zeigen. Darum wird der Entscheidungsindex je Episode in `time_bins` gleich breite Abschnitte geteilt
+    (`min(time_bins - 1, floor(decision * time_bins / (max_decision + 1)))`, `max_decision` über den ganzen Lauf, auch wenn
+    `min_b_frac` einzelne Entscheidungen ausschließt) und je Abschnitt korreliert. Abschnitte mit weniger als 3 verschiedenen
+    `b_frac`-Werten oder konstantem Abstand werden übersprungen; ohne brauchbaren Abschnitt ist das Ergebnis NaN.
+    `metric` ist `clear_goal` oder `clear_delta` (= clear_goal - clear_agent); `min_b_frac=0.0` nimmt nur Entscheidungen mit
+    `b_frac >= 0`, `None` alle.
+    """
+    if metric not in ("clear_goal", "clear_delta"):
+        raise ValueError(f"metric muss clear_goal oder clear_delta sein: {metric!r}")
+    if time_bins < 1:
+        raise ValueError(f"time_bins muss mindestens 1 sein: {time_bins}")
+    _require_columns(decisions, ["decision", "b_frac", *BASE_METRICS])
+    if "run_id" in decisions.columns and decisions["run_id"].nunique() > 1:
+        raise ValueError("within_run_trend nimmt die Entscheidungen eines einzigen Laufs, die Tabelle enthält mehrere run_id")
+    _require_finite(decisions, ["decision", "b_frac", *BASE_METRICS])
+    if len(decisions) == 0:
+        return math.nan
+    index = decisions["decision"].to_numpy(dtype=float)
+    if (index < 0).any() or (index != np.floor(index)).any():
+        raise ValueError("decision muss eine nicht negative ganze Zahl sein")
+    index = index.astype(np.int64)
+    stratum = np.minimum(time_bins - 1, (index * time_bins) // (index.max() + 1))
+    table = _with_delta(decisions).assign(_stratum=stratum)
+    if min_b_frac is not None:
+        table = table[table["b_frac"] >= min_b_frac]
+    weighted, total = 0.0, 0
+    for _, part in table.groupby("_stratum"):
+        budget = part["b_frac"].to_numpy(dtype=float)
+        values = part[metric].to_numpy(dtype=float)
+        if len(np.unique(budget)) < 3 or np.ptp(values) == 0:
+            continue
+        rho = float(spearmanr(budget, values)[0])
+        if math.isnan(rho):
+            continue
+        weighted += rho * len(part)
+        total += len(part)
+    return weighted / total if total else math.nan
+
+
+# ---------- Vergleich der Systeme ----------
+
+def _mean_ci(values: np.ndarray, rule: dict) -> tuple[float, float, float]:
+    if len(values) == 0:
+        return math.nan, math.nan, math.nan
+    ci_low = ci_high = math.nan
+    if len(values) >= 2:
+        ci_low, ci_high = bootstrap_ci(values, rule["n_boot"], rule["alpha"], rule["bootstrap_seed"])
+    return float(values.mean()), ci_low, ci_high
+
+
+def compare_systems(trends: pd.DataFrame, rule: dict) -> dict:
+    """Je Zelle die seed-gepaarte Differenz CHRL minus Baseline der Läufe-Trends (`within_run_trend`) mit Urteil nach Regel.
+
+    `trends` hat die Spalten `system` (`hiro_baseline` oder `chrl`), `seed`, `cell` und `trend` (ein Wert je Lauf). Läufe mit
+    nicht endlichem Trend fallen aus Gruppen und Paaren. Gepaart werden nur Seeds mit endlichem Trend in BEIDEN Systemen.
+    `effect` heißt, dass das Intervall der gepaarten Differenz die Null ausschließt; `supports_hypothesis`, dass zusätzlich das
+    Vorzeichen der Differenz zu `rule["expected_direction"]` passt. Eine Zelle nur eines Systems liefert NaN und `n_pairs` 0.
+    """
+    if rule["expected_direction"] not in _SIGN:
+        raise ValueError(f"expected_direction muss negative oder positive sein: {rule['expected_direction']!r}")
+    _require_columns(trends, ["system", "seed", "cell", "trend"])
+    unknown = sorted(set(trends["system"]) - {BASELINE, CHRL})
+    if unknown:
+        raise ValueError(f"unbekanntes system: {unknown}")
+    if trends.duplicated(["system", "seed", "cell"]).any():
+        raise ValueError("Lauf doppelt: (system, seed, cell) kommt mehrfach vor")
+    expected = _SIGN[rule["expected_direction"]]
+    result = {}
+    for cell in pd.unique(trends["cell"]):
+        part = trends[(trends["cell"] == cell) & np.isfinite(trends["trend"].to_numpy(dtype=float))]
+        by_system = {system: part[part["system"] == system].set_index("seed")["trend"].astype(float)
+                     for system in (BASELINE, CHRL)}
+        seeds = sorted(set(by_system[BASELINE].index) & set(by_system[CHRL].index))
+        diffs = np.array([by_system[CHRL][seed] - by_system[BASELINE][seed] for seed in seeds], dtype=float)
+        base_mean, base_low, base_high = _mean_ci(by_system[BASELINE].to_numpy(), rule)
+        chrl_mean, chrl_low, chrl_high = _mean_ci(by_system[CHRL].to_numpy(), rule)
+        mean_diff, ci_low, ci_high = _mean_ci(diffs, rule)
+        d_z, hedges_g = effect_sizes(diffs)
+        effect = bool(math.isfinite(ci_low) and math.isfinite(ci_high) and (ci_low > 0 or ci_high < 0))
+        direction = 0 if math.isnan(mean_diff) else int(np.sign(mean_diff))
+        result[cell] = {
+            "baseline_mean": base_mean, "baseline_ci_low": base_low, "baseline_ci_high": base_high,
+            "chrl_mean": chrl_mean, "chrl_ci_low": chrl_low, "chrl_ci_high": chrl_high,
+            "n_baseline": len(by_system[BASELINE]), "n_chrl": len(by_system[CHRL]),
+            "mean_diff": mean_diff, "ci_low": ci_low, "ci_high": ci_high, "d_z": d_z, "hedges_g": hedges_g,
+            "n_pairs": len(diffs), "incomplete": bool(len(diffs) < rule["min_seeds"]),
+            "effect": effect, "direction": direction, "supports_hypothesis": bool(effect and direction == expected),
+            "hypothesis_confirmed": bool(rule["hypothesis_confirmed"]),
+        }
+    return result
+
+
+# ---------- 2D-Verteilung der Subziele ----------
+
+def goal_density(decisions: pd.DataFrame, bins: int, edges: Sequence[float], extent: float, by: str = "b_frac") -> np.ndarray:
+    """Zahl der Subziele (`goal_dx`, `goal_dy`) im Agentenkoordinatensystem je Behälter von `by`.
+
+    Form `(len(edges) - 1, bins, bins)`: erste Achse der Behälter (halboffen wie in `bin_by_budget`), zweite `goal_dx`, dritte
+    `goal_dy`, beide Achsen über `[-extent, extent]`. Jede Entscheidung wird genau einmal gezählt; eine Entscheidung außerhalb
+    des Quadrats oder ohne Behälter ist ein `ValueError`.
+    """
+    if bins < 1:
+        raise ValueError(f"bins muss mindestens 1 sein: {bins}")
+    if not (math.isfinite(extent) and extent > 0):
+        raise ValueError(f"extent muss eine positive endliche Zahl sein: {extent}")
+    edge_array = _edges_array(edges)
+    _require_columns(decisions, [by, "goal_dx", "goal_dy"])
+    _require_finite(decisions, [by, "goal_dx", "goal_dy"])
+    dx = decisions["goal_dx"].to_numpy(dtype=float)
+    dy = decisions["goal_dy"].to_numpy(dtype=float)
+    outside = (np.abs(dx) > extent) | (np.abs(dy) > extent)
+    if outside.any():
+        raise ValueError(f"{int(outside.sum())} Subziele liegen außerhalb des Quadrats extent={extent:g}")
+    index = _assign_bins(decisions[by].to_numpy(dtype=float), edge_array, by)
+    density = np.zeros((len(edge_array) - 1, bins, bins), dtype=np.int64)
+    for i in range(len(edge_array) - 1):
+        chosen = index == i
+        if chosen.any():
+            counts, _, _ = np.histogram2d(dx[chosen], dy[chosen], bins=bins, range=[[-extent, extent], [-extent, extent]])
+            density[i] = counts.astype(np.int64)
+    return density
