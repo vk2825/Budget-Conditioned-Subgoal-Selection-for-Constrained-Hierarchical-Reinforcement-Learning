@@ -13,6 +13,7 @@ from pathlib import Path
 
 
 from chrl.analysis.hierarchy_checks import env_cfg_for_run, load_run_configs, open_env
+from chrl.analysis.sweep_tables import csv_fingerprint
 from chrl.envs.sim_access import get_hazards
 from chrl.eval.rollout import evaluate_policy
 from chrl.hiro.agent import HiroAgent
@@ -21,7 +22,14 @@ from chrl.hiro.segment import validate_horizon
 EPISODES_FILE = "eval_episodes.csv"
 DECISIONS_FILE = "eval_decisions.csv"
 SUMMARY_FILE = "eval_summary.json"
-_MATCH_KEYS = ("n_episodes", "seed_base", "model_sha256")
+# Version der Bewertung: bei jeder Änderung ihrer Bedeutung erhöhen (Rollout, Abstand zu den Hazards, deterministische
+# Politik, Hazards). Sie ist Teil des Schlüssels für die Wiederverwendung: eine Bewertung einer anderen Version wird neu
+# gerechnet, und die Sweep-Auswertung zählt nur die Version ihrer Regel.
+EVAL_VERSION = 1
+_MATCH_KEYS = ("n_episodes", "seed_base", "model_sha256", "eval_version")
+# Aus der summary.json des Trainings (scripts/train_hiro.py) übernommen: ordnet die Bewertung dem Trainingsstand zu.
+_RUN_KEYS = ("config_hash", "hiro_config_hash", "git_commit", "git_dirty", "algo")
+_TABLES = (("episodes", EPISODES_FILE), ("decisions", DECISIONS_FILE))
 
 
 def _sha256(path: Path) -> str:
@@ -42,21 +50,43 @@ def _require(summary: dict, key: str, run_dir: Path):
     return summary[key]
 
 
-def find_stored_evaluation(run_dir: Path, n_episodes: int, seed_base: int) -> dict | None:
-    """Gespeicherte Bewertung, wenn sie zu `n_episodes`, `seed_base` und dem jetzigen `model.pt` passt, sonst `None`.
+def _stored_matches(run_dir: Path, stored: dict, n_episodes: int, seed_base: int) -> bool:
+    train_summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    if not isinstance(train_summary, dict):
+        return False
+    wanted = {"n_episodes": n_episodes, "seed_base": seed_base, "eval_version": EVAL_VERSION,
+              "model_sha256": _sha256(run_dir / "model.pt")}
+    if any(stored.get(key) != wanted[key] for key in _MATCH_KEYS):
+        return False
+    # derselbe Trainingsstand: Herkunft und Schrittzahl wie in der jetzigen summary.json
+    if any(key not in train_summary or stored.get(key) != train_summary[key] for key in _RUN_KEYS):
+        return False
+    if stored.get("model_total_steps") != train_summary.get("total_steps"):
+        return False
+    # die Tabellen auf der Platte sind genau die, die zu dieser Zusammenfassung geschrieben wurden
+    for prefix, name in _TABLES:
+        if csv_fingerprint((run_dir / name).read_bytes()) != (stored.get(f"{prefix}_rows"), stored.get(f"{prefix}_sha256")):
+            return False
+    return True
 
-    Fehlt eine der drei Dateien oder ist die Zusammenfassung unlesbar, gilt die Bewertung als nicht vorhanden.
+
+def find_stored_evaluation(run_dir: Path, n_episodes: int, seed_base: int) -> dict | None:
+    """Gespeicherte Bewertung, wenn sie noch gilt, sonst `None`.
+
+    Sie gilt, wenn `n_episodes`, `seed_base`, `EVAL_VERSION` und der SHA-256 des jetzigen `model.pt` passen, die
+    übernommenen Angaben des Trainings (`_RUN_KEYS`, `model_total_steps`) der jetzigen `summary.json` entsprechen und
+    Zeilenzahl und SHA-256 beider Tabellen mit der Zusammenfassung übereinstimmen. Fehlt eine Datei oder ist eine unlesbar
+    (gesperrt, kein UTF-8, kein JSON-Objekt), gilt die Bewertung als nicht vorhanden und wird neu gerechnet.
     """
     run_dir = Path(run_dir)
-    summary_path = run_dir / SUMMARY_FILE
-    if not (run_dir / "model.pt").exists() or not all((run_dir / n).exists() for n in (SUMMARY_FILE, EPISODES_FILE, DECISIONS_FILE)):
+    needed = ("model.pt", "summary.json", SUMMARY_FILE, EPISODES_FILE, DECISIONS_FILE)
+    if not all((run_dir / name).exists() for name in needed):
         return None
     try:
-        stored = json.loads(summary_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return None
-    wanted = {"n_episodes": n_episodes, "seed_base": seed_base, "model_sha256": _sha256(run_dir / "model.pt")}
-    if not isinstance(stored, dict) or any(stored.get(key) != wanted[key] for key in _MATCH_KEYS):
+        stored = json.loads((run_dir / SUMMARY_FILE).read_text(encoding="utf-8"))
+        if not isinstance(stored, dict) or not _stored_matches(run_dir, stored, n_episodes, seed_base):
+            return None
+    except (OSError, ValueError):  # UnicodeDecodeError und JSONDecodeError sind ValueError
         return None
     return stored
 
@@ -73,8 +103,9 @@ def evaluate_run_dir(
 ) -> dict:
     """Einen fertigen Lauf bewerten, die drei `eval_*`-Dateien in den Laufordner schreiben und die Zusammenfassung liefern.
 
-    Passt eine vorhandene Bewertung zu `n_episodes`, `seed_base` und dem SHA-256 von `model.pt`, wird nichts neu
-    gerechnet; sonst (oder mit `force`) wird neu gerechnet und überschrieben. `episode_len` und `budget` sind nur eine
+    Gilt eine vorhandene Bewertung noch (`find_stored_evaluation`), wird nichts neu gerechnet; sonst (oder mit `force`)
+    wird neu gerechnet und überschrieben. Die `summary.json` des Laufs muss `_RUN_KEYS` nennen, die Werte werden in
+    `eval_summary.json` übernommen, sonst ist das ein `ValueError`. `episode_len` und `budget` sind nur eine
     Kontrolle gegen die Angaben des Laufs. Eine übergebene Umgebung gehört dem Aufrufer, eine selbst geöffnete wird
     geschlossen; `hazards_fn` ist für Tests mit einer eigenen Umgebung gedacht.
     """
@@ -85,6 +116,11 @@ def evaluate_run_dir(
     if not isinstance(use_budget, bool):
         raise ValueError(f"use_budget in {run_dir / 'summary.json'} muss true oder false sein, ist {use_budget!r}")
     total_steps = int(_require(train_summary, "total_steps", run_dir))
+    missing = [key for key in _RUN_KEYS if key not in train_summary]
+    if missing:
+        raise ValueError(f"{run_dir / 'summary.json'} nennt {', '.join(missing)} nicht; ohne diese Angaben lässt sich die "
+                         "Bewertung keinem Trainingsstand zuordnen (Lauf mit einem älteren Trainingsskript?)")
+    provenance = {key: train_summary[key] for key in _RUN_KEYS}
     agent_cfg, hiro_cfg = load_run_configs(run_dir)
     for key, value in (("k", hiro_cfg.k), ("goal_scale", hiro_cfg.goal_scale)):
         if key in train_summary and not math.isclose(float(train_summary[key]), float(value)):
@@ -108,6 +144,8 @@ def evaluate_run_dir(
         if owns_env:
             env.close()
 
+    episodes_data = episodes.to_csv(index=False).encode("utf-8")
+    decisions_data = decisions.to_csv(index=False).encode("utf-8")
     summary = {
         "mean_return": float(episodes["ret"].mean()),
         "mean_cost": float(episodes["cost"].mean()),
@@ -122,12 +160,19 @@ def evaluate_run_dir(
         "episode_len": env_cfg["episode_len"],
         "budget": env_cfg["budget"],
         "env_id": env_cfg["env_id"],
+        "eval_version": EVAL_VERSION,
+        **provenance,
+        # Datenzeilen und SHA-256 genau der Bytes, die unten geschrieben werden
+        "episodes_rows": len(episodes),
+        "decisions_rows": len(decisions),
+        "episodes_sha256": hashlib.sha256(episodes_data).hexdigest(),
+        "decisions_sha256": hashlib.sha256(decisions_data).hexdigest(),
     }
     text = json.dumps(summary, indent=2, allow_nan=False)  # vor dem Schreiben: nicht endliche Mittel brechen ab
     # Die Zusammenfassung zuerst entfernen und zuletzt schreiben: bricht der Lauf dazwischen ab, bleibt keine alte
     # Zusammenfassung neben neuen Tabellen stehen.
     (run_dir / SUMMARY_FILE).unlink(missing_ok=True)
-    episodes.to_csv(run_dir / EPISODES_FILE, index=False)
-    decisions.to_csv(run_dir / DECISIONS_FILE, index=False)
+    (run_dir / EPISODES_FILE).write_bytes(episodes_data)
+    (run_dir / DECISIONS_FILE).write_bytes(decisions_data)
     (run_dir / SUMMARY_FILE).write_text(text, encoding="utf-8")
     return summary

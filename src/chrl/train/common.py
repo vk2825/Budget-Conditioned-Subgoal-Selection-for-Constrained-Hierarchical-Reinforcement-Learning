@@ -7,6 +7,8 @@ from chrl.omni.runner import validate_summary
 _RESULT_FILES = (
     "progress.csv", "summary.json", "summary.invalid.json", "run_info.json", "agent_config.json", "hiro_config.json",
     "model.pt",
+    # Bewertung (chrl.eval.run): sie gehört zum Modell des alten Versuchs und darf nach einem Neustart nicht stehen bleiben
+    "eval_episodes.csv", "eval_decisions.csv", "eval_summary.json",
 )
 
 

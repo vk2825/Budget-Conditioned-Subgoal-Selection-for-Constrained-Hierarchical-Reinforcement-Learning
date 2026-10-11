@@ -16,6 +16,14 @@ def test_clean_previous_attempt_removes_results_but_keeps_launcher_files(tmp_pat
     assert sorted(path.name for path in tmp_path.iterdir()) == ["status.json", "stdout.log"]
 
 
+def test_clean_previous_attempt_removes_the_evaluation_of_the_old_attempt(tmp_path):
+    # Eine Bewertung des alten Versuchs darf nach dem Neustart nicht neben dem neuen Modell stehen bleiben.
+    for name in ("eval_episodes.csv", "eval_decisions.csv", "eval_summary.json", "status.json", "stdout.log"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    clean_previous_attempt(tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["status.json", "stdout.log"]
+
+
 def test_valid_summary_is_written_without_nan(tmp_path):
     write_summary(tmp_path, dict(VALID), expected_steps=1000)
     assert json.loads((tmp_path / "summary.json").read_text(encoding="utf-8")) == VALID

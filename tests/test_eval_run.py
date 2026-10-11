@@ -25,7 +25,10 @@ CENTERS = np.array([[0.2, 0.1], [-0.5, 0.4]])
 SUMMARY_KEYS = {
     "mean_return", "mean_cost", "satisfaction_rate", "n_episodes", "seed_base", "k", "goal_scale", "use_budget",
     "model_total_steps", "model_sha256", "episode_len", "budget", "env_id",
+    "eval_version", "config_hash", "hiro_config_hash", "git_commit", "git_dirty", "algo", "episodes_rows",
+    "decisions_rows", "episodes_sha256", "decisions_sha256",
 }
+PROVENANCE = {"config_hash": "c0ffee", "hiro_config_hash": "beef01", "git_commit": "0123abc", "git_dirty": True}
 
 
 class _Space:
@@ -69,8 +72,10 @@ def _hazards(env):
 
 
 def _write_run(run_dir: Path, use_budget=True, seed=0, hidden=(8, 8), saved_use_budget=None, summary=True,
-               model=True, episode_len=EPISODE_LEN, total_steps=1234) -> Path:
-    """Fertiger Laufordner: Konfigurationen, gespeichertes `HiroAgent`-Modell und `summary.json` wie in `train_hiro.py`."""
+               model=True, episode_len=EPISODE_LEN, total_steps=1234, drop=(), **train_over) -> Path:
+    """Fertiger Laufordner: Konfigurationen, gespeichertes `HiroAgent`-Modell und `summary.json` wie in `train_hiro.py`.
+
+    `drop` nimmt Schlüssel aus der `summary.json`, `train_over` überschreibt Werte darin."""
     cfg = load_agent_config(CONFIGS / "agent_sac_lag.yaml", {"hidden_sizes": [8, 8]})
     hiro = load_hiro_config(CONFIGS / "hiro.yaml", {"k": K})
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -81,9 +86,13 @@ def _write_run(run_dir: Path, use_budget=True, seed=0, hidden=(8, 8), saved_use_
         flag = use_budget if saved_use_budget is None else saved_use_budget
         torch.save(HiroAgent(saved_cfg, hiro, OBS_DIM, use_budget=flag, seed=seed).state_dict(), run_dir / "model.pt")
     if summary:
-        (run_dir / "summary.json").write_text(json.dumps({
+        content = {
             "total_steps": total_steps, "budget": BUDGET, "env_id": "SafetyPointGoal1-v0", "episode_len": episode_len,
-            "use_budget": use_budget, "k": hiro.k, "goal_scale": hiro.goal_scale}), encoding="utf-8")
+            "use_budget": use_budget, "k": hiro.k, "goal_scale": hiro.goal_scale,
+            "algo": "chrl" if use_budget else "hiro_baseline", **PROVENANCE, **train_over}
+        for key in drop:
+            del content[key]
+        (run_dir / "summary.json").write_text(json.dumps(content), encoding="utf-8")
     return run_dir
 
 
@@ -167,6 +176,98 @@ def test_summary_has_exactly_the_agreed_keys_and_the_run_metadata(tmp_path):
     assert summary["model_sha256"] == hashlib.sha256((run / "model.pt").read_bytes()).hexdigest()
     assert summary["env_id"] == "SafetyPointGoal1-v0" and summary["budget"] == BUDGET
     assert summary["goal_scale"] == load_hiro_config(CONFIGS / "hiro.yaml", {"k": K}).goal_scale
+
+
+def test_summary_records_the_evaluation_version_the_training_provenance_and_the_tables(tmp_path):
+    run = _write_run(tmp_path / "run", use_budget=False, git_dirty=False)
+    summary = _evaluate(run, n_episodes=3)
+    assert summary["eval_version"] == eval_run.EVAL_VERSION == 1
+    assert {key: summary[key] for key in PROVENANCE} == {**PROVENANCE, "git_dirty": False}  # Kopie aus summary.json
+    assert summary["algo"] == "hiro_baseline"
+    for prefix, name in (("episodes", "eval_episodes.csv"), ("decisions", "eval_decisions.csv")):
+        data = (run / name).read_bytes()
+        assert summary[f"{prefix}_sha256"] == hashlib.sha256(data).hexdigest()
+        assert summary[f"{prefix}_rows"] == len(pd.read_csv(run / name))
+    assert (summary["episodes_rows"], summary["decisions_rows"]) == (3, 3 * (EPISODE_LEN // K))
+
+
+@pytest.mark.parametrize("key", ["config_hash", "hiro_config_hash", "git_commit", "git_dirty", "algo"])
+def test_a_training_summary_without_provenance_is_an_error(tmp_path, key):
+    run = _write_run(tmp_path / "run", drop=(key,))
+    with pytest.raises(ValueError, match=key):
+        _evaluate(run)
+    assert not (run / "eval_summary.json").exists()
+
+
+@pytest.fixture
+def policy_calls(monkeypatch):
+    """Zählt die Aufrufe von `evaluate_policy`: jeder Aufruf ist eine neu gerechnete Bewertung."""
+    calls = []
+    real = eval_run.evaluate_policy
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(eval_run, "evaluate_policy", spy)
+    return calls
+
+
+def test_an_untouched_evaluation_is_reused(tmp_path, policy_calls):
+    run = _write_run(tmp_path / "run")
+    first = _evaluate(run)
+    assert _evaluate(run) == first and len(policy_calls) == 1
+    assert find_stored_evaluation(run, 3, 1_000_000) == first
+
+
+def test_an_evaluation_of_another_evaluator_version_is_not_reused(tmp_path, policy_calls, monkeypatch):
+    run = _write_run(tmp_path / "run")
+    _evaluate(run)
+    monkeypatch.setattr(eval_run, "EVAL_VERSION", 2)
+    assert find_stored_evaluation(run, 3, 1_000_000) is None
+    assert _evaluate(run)["eval_version"] == 2 and len(policy_calls) == 2
+
+
+def _edit_last_field(data: bytes) -> bytes:
+    """Erstes Zeichen des letzten Feldes der letzten Zeile ändern: gleiche Zeilenzahl, anderer Inhalt."""
+    data = bytearray(data)
+    index = data.rindex(b",") + 1
+    data[index] = ord("8") if data[index] == ord("9") else ord("9")
+    return bytes(data)
+
+
+def _drop_last_line(data: bytes) -> bytes:
+    return b"".join(data.splitlines(keepends=True)[:-1])
+
+
+@pytest.mark.parametrize("name", ["eval_episodes.csv", "eval_decisions.csv"])
+@pytest.mark.parametrize("damage", [_edit_last_field, _drop_last_line])
+def test_an_edited_or_truncated_table_is_not_reused(tmp_path, policy_calls, name, damage):
+    run = _write_run(tmp_path / "run")
+    first = _evaluate(run)
+    path = run / name
+    original = path.read_bytes()
+    path.write_bytes(damage(original))
+    assert find_stored_evaluation(run, 3, 1_000_000) is None
+    assert _evaluate(run) == first and len(policy_calls) == 2  # neu gerechnet (deterministisch: gleiches Ergebnis)
+    assert path.read_bytes() == original
+
+
+def test_an_evaluation_is_not_reused_after_the_training_summary_changed(tmp_path, policy_calls):
+    run = _write_run(tmp_path / "run")
+    _evaluate(run)
+    _write_run(run, model=False, config_hash="ffffff")  # gleiches model.pt, andere Konfiguration in summary.json
+    assert find_stored_evaluation(run, 3, 1_000_000) is None
+    assert _evaluate(run)["config_hash"] == "ffffff" and len(policy_calls) == 2
+
+
+@pytest.mark.parametrize("damage", [b"\xff\xfe kein UTF-8", "[1, 2]".encode("utf-8")])
+def test_an_unreadable_stored_summary_means_recompute_not_a_crash(tmp_path, policy_calls, damage):
+    run = _write_run(tmp_path / "run")
+    _evaluate(run)
+    (run / "eval_summary.json").write_bytes(damage)
+    assert find_stored_evaluation(run, 3, 1_000_000) is None
+    assert set(_evaluate(run)) == SUMMARY_KEYS and len(policy_calls) == 2
 
 
 def test_summary_matches_the_episode_table(tmp_path):

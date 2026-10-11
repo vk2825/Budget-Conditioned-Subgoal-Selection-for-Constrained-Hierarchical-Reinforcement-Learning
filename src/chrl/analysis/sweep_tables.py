@@ -5,6 +5,7 @@
 Differenz CHRL minus Baseline je Seed mit Effektgröße. Nur Läufe mit Status `ok` zählen; fehlen Seeds, wird das
 ausgewiesen (`n_seeds`, `incomplete`) und nie stillschweigend über weniger Seeds gemittelt.
 """
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -28,6 +29,14 @@ CELL_COLUMNS = ["system", "budget", "episode_len", "metric", "mean", "ci_low", "
                 "incomplete"]
 PAIRED_COLUMNS = ["budget", "episode_len", "metric", "mean_diff", "ci_low", "ci_high", "d_z", "hedges_g", "n_pairs",
                   "incomplete"]
+
+
+def csv_fingerprint(data: bytes) -> tuple[int, str]:
+    """(Zahl der Datenzeilen, SHA-256) einer CSV-Datei aus ihren Bytes; die Kopfzeile zählt nicht mit.
+
+    Dieselbe Prüfung nutzen `chrl.eval.run` (Wiederverwendung einer Bewertung) und `load_sweep`.
+    """
+    return len(data.splitlines()) - 1, hashlib.sha256(data).hexdigest()
 
 
 def _is_finite_number(value) -> bool:
