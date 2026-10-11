@@ -28,9 +28,10 @@ _REQUIRED_KEYS = ("mean_return", "mean_cost", "satisfaction_rate", "n_episodes",
                   "decisions_rows", "episodes_sha256", "decisions_sha256")
 _NUMERIC_KEYS = ("mean_return", "mean_cost", "satisfaction_rate", "n_episodes", "seed_base", "model_total_steps",
                  "episode_len", "budget", "k", "goal_scale", "eval_version", "episodes_rows", "decisions_rows")
-_TEXT_KEYS = ("model_sha256", "env_id", "config_hash", "hiro_config_hash", "git_commit", "algo", "episodes_sha256",
-              "decisions_sha256")
-_BOOL_KEYS = ("use_budget", "git_dirty")
+_TEXT_KEYS = ("model_sha256", "env_id", "config_hash", "hiro_config_hash", "algo", "episodes_sha256", "decisions_sha256")
+_BOOL_KEYS = ("use_budget",)
+# Nur festgehalten, nicht geprüft: null heißt, git war beim Training nicht abfragbar (chrl.runinfo), das ist zulässig.
+_OPTIONAL_KEYS = {"git_commit": str, "git_dirty": bool}
 # Angaben, die nur geprüft werden, wenn die Regel einen Wert nennt (null: nur Einheitlichkeit über die Matrix)
 _RULE_PINNED_KEYS = ("k", "goal_scale", "env_id")
 # Müssen unter den sonst gültigen Läufen über die ganze Matrix gleich sein; git_commit und git_dirty werden nur
@@ -71,6 +72,7 @@ def _read_summary(path: Path) -> tuple[dict | None, str]:
     bad = [key for key in _NUMERIC_KEYS if not _is_finite_number(content[key])]
     bad += [key for key in _TEXT_KEYS if not isinstance(content[key], str)]
     bad += [key for key in _BOOL_KEYS if not isinstance(content[key], bool)]
+    bad += [key for key, kind in _OPTIONAL_KEYS.items() if content[key] is not None and type(content[key]) is not kind]
     if bad:
         return None, f"kein gültiger Wert (Zahl, Text bzw. true/false erwartet): {', '.join(bad)}"
     return content, ""

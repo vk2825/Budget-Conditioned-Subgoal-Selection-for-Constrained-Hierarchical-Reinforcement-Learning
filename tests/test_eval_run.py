@@ -342,6 +342,22 @@ def test_runs_written_by_the_evaluation_pass_the_validity_chain_of_the_sweep(tmp
     assert (load_sweep(tmp_path, matrix, rule)["status"] == "ok").all()
 
 
+def test_a_run_with_unknown_git_provenance_is_evaluated_reused_and_valid(tmp_path, policy_calls):
+    from chrl.analysis.sweep_tables import load_sweep
+
+    matrix = {"systems": ["hiro_baseline", "chrl"], "cells": [{"budget": BUDGET, "episode_len": EPISODE_LEN}], "seeds": [0]}
+    rule = {"n_episodes": 3, "seed_base": 7, "steps": 1234, "eval_version": eval_run.EVAL_VERSION, "k": K,
+            "goal_scale": None, "env_id": "SafetyPointGoal1-v0"}
+    for system in matrix["systems"]:  # summary.json mit null wie von runinfo, wenn git nicht abfragbar ist
+        run = _write_run(tmp_path / f"{system}_B25_T10_s0", use_budget=system == "chrl", git_commit=None, git_dirty=None)
+        summary = _evaluate(run, n_episodes=3, seed_base=7)
+        assert summary["git_commit"] is None and summary["git_dirty"] is None
+        assert _evaluate(run, n_episodes=3, seed_base=7) == summary  # null gegen null: wiederverwendet, kein Absturz
+    assert len(policy_calls) == 2
+    df = load_sweep(tmp_path, matrix, rule)
+    assert (df["status"] == "ok").all(), df["reason"].tolist()
+
+
 def test_baseline_and_chrl_runs_get_identical_reset_seeds(tmp_path):
     seeds, tables = {}, {}
     for name, use_budget in (("baseline", False), ("chrl", True)):

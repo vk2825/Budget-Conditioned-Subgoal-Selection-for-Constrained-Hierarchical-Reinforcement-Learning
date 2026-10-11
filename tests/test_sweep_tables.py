@@ -247,6 +247,22 @@ def test_a_fully_consistent_matrix_is_all_ok_with_different_git_states(tmp_path)
     assert (df["status"] == "ok").all() and (df["reason"] == "").all()
 
 
+def test_unknown_git_provenance_is_accepted(tmp_path):
+    # runinfo schreibt null, wenn git nicht abfragbar ist (kein PATH, kein Checkout, "dubious ownership")
+    spec = expand_matrix(MATRIX)[6]
+    _write_all(tmp_path, lambda s: {"git_commit": None, "git_dirty": None} if s == spec else {})
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    assert (df["status"] == "ok").all(), df.loc[df["status"] != "ok", "reason"].tolist()
+
+
+@pytest.mark.parametrize("key,bad", [("git_commit", 5), ("git_dirty", "yes"), ("git_commit", True), ("git_dirty", 0)])
+def test_git_provenance_of_another_type_is_still_corrupt(tmp_path, key, bad):
+    spec = expand_matrix(MATRIX)[6]
+    _write_all(tmp_path, lambda s: {key: bad} if s == spec else {})
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "corrupt" and key in row["reason"]
+
+
 def test_a_run_without_its_model_is_stale(tmp_path):
     _write_all(tmp_path)
     spec = expand_matrix(MATRIX)[4]
