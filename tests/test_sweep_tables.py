@@ -1,0 +1,428 @@
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+
+from chrl.analysis.sweep_tables import cell_table, load_sweep, paired_difference
+from chrl.launch.matrix import expand_matrix
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "scripts" / "summarize_sweep.py"
+MATRIX = yaml.safe_load((REPO / "configs" / "sweep.yaml").read_text(encoding="utf-8"))
+RULE = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))
+CELL = (25.0, 1000)
+
+
+# ---------- Hilfen ----------
+
+def _summary(system="hiro_baseline", budget=25.0, episode_len=1000, ret=5.0, cost=20.0, sat=0.5, **over):
+    return {"mean_return": ret, "mean_cost": cost, "satisfaction_rate": sat, "n_episodes": 100, "seed_base": 1_000_000,
+            "k": 25, "goal_scale": 0.75, "use_budget": system == "chrl", "model_total_steps": 1000, "model_sha256": "ab",
+            "episode_len": episode_len, "budget": budget, "env_id": "SafetyPointGoal1-v0", **over}
+
+
+def _write_run(root: Path, spec, **over):
+    run = root / spec.run_id
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "eval_summary.json").write_text(
+        json.dumps(_summary(spec.system, spec.budget, spec.episode_len, **over)), encoding="utf-8")
+
+
+def _write_all(root: Path, value=lambda spec: {}, skip=()):
+    """Alle 50 Läufe der Matrix; `value(spec)` liefert Überschreibungen, `skip` sind run_ids ohne Datei."""
+    for spec in expand_matrix(MATRIX):
+        if spec.run_id not in skip:
+            _write_run(root, spec, **value(spec))
+
+
+def _frame(rows):
+    """Tabelle im Format von load_sweep: Zeilen (system, budget, episode_len, seed, status, ret)."""
+    return pd.DataFrame([{
+        "run_id": f"{s}_B{b:g}_T{t}_s{seed}", "system": s, "budget": float(b), "episode_len": t, "seed": seed,
+        "status": status, "reason": "" if status == "ok" else "x", "ret": ret if status == "ok" else np.nan,
+        "cost": ret * 2 if status == "ok" else np.nan, "satisfaction_rate": 0.5 if status == "ok" else np.nan,
+    } for s, b, t, seed, status, ret in rows])
+
+
+def _cell_rows(base, chrl, statuses_base=None, statuses_chrl=None, cell=CELL):
+    rows = []
+    for system, values, statuses in (("hiro_baseline", base, statuses_base), ("chrl", chrl, statuses_chrl)):
+        for seed, value in enumerate(values):
+            rows.append((system, cell[0], cell[1], seed, (statuses or ["ok"] * len(values))[seed], value))
+    return rows
+
+
+def _only(table, **conditions):
+    selected = table
+    for column, value in conditions.items():
+        selected = selected[selected[column] == value]
+    assert len(selected) == 1, selected
+    return selected.iloc[0]
+
+
+# ---------- Regeldatei ----------
+
+def test_committed_rule_has_the_registered_values():
+    assert RULE == {
+        "metrics": ["ret", "cost", "satisfaction_rate"], "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0,
+        "min_seeds": 5, "n_episodes": 100, "seed_base": 1_000_000, "steps": None,
+        "rq1_cell": {"budget": 25, "episode_len": 1000},
+        "rq2_budget_cells": [{"budget": 10, "episode_len": 1000}, {"budget": 25, "episode_len": 1000},
+                             {"budget": 50, "episode_len": 1000}],
+        "rq2_length_cells": [{"budget": 25, "episode_len": 500}, {"budget": 25, "episode_len": 1000},
+                             {"budget": 25, "episode_len": 2000}],
+    }
+
+
+def test_rq2_cells_cover_budget_and_episode_length_as_in_the_matrix():
+    matrix_cells = {(float(c["budget"]), int(c["episode_len"])) for c in MATRIX["cells"]}
+
+    def cells(entries):
+        return {(float(c["budget"]), int(c["episode_len"])) for c in entries}
+
+    rq1 = cells([RULE["rq1_cell"]])
+    budget = cells(RULE["rq2_budget_cells"])
+    length = cells(RULE["rq2_length_cells"])
+    assert (rq1 | budget | length) <= matrix_cells  # jede genannte Zelle gibt es in der Matrix
+    assert (rq1 | budget | length) == matrix_cells  # und zusammen decken sie die ganze Matrix ab
+    assert len({b for b, _ in budget}) == len(budget) and {t for _, t in budget} == {1000}  # nur das Budget variiert
+    assert len({t for _, t in length}) == len(length) and {b for b, _ in length} == {25.0}  # nur die Länge variiert
+    assert rq1 <= budget and rq1 <= length  # die Zelle von RQ1 ist der gemeinsame Mittelpunkt
+
+
+# ---------- load_sweep ----------
+
+def test_load_sweep_has_one_row_per_expected_run_and_reads_the_metrics(tmp_path):
+    _write_all(tmp_path, lambda spec: {"ret": 1.5, "cost": 2.5, "sat": 0.25})
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    assert list(df.columns) == ["run_id", "system", "budget", "episode_len", "seed", "status", "reason", "ret", "cost",
+                                "satisfaction_rate"]
+    assert df["run_id"].tolist() == [spec.run_id for spec in expand_matrix(MATRIX)]
+    assert (df["status"] == "ok").all() and (df["reason"] == "").all()
+    assert (df["ret"] == 1.5).all() and (df["cost"] == 2.5).all() and (df["satisfaction_rate"] == 0.25).all()
+
+
+def test_missing_directory_or_file_is_missing_with_nan_metrics(tmp_path):
+    specs = expand_matrix(MATRIX)
+    _write_all(tmp_path, skip={specs[0].run_id, specs[1].run_id})
+    (tmp_path / specs[1].run_id).mkdir()  # Ordner ohne eval_summary.json
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    assert df["status"].tolist()[:2] == ["missing", "missing"] and (df["status"][2:] == "ok").all()
+    assert df.loc[:1, ["ret", "cost", "satisfaction_rate"]].isna().all().all()
+    assert (df.loc[:1, "reason"] != "").all()
+
+
+@pytest.mark.parametrize("damage", [
+    "{kaputt", "[1, 2]", '"text"', b"\xff\xfe\x00 kein UTF-8",
+])
+def test_unreadable_or_non_object_files_are_corrupt(tmp_path, damage):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[3]
+    path = tmp_path / spec.run_id / "eval_summary.json"
+    path.write_bytes(damage if isinstance(damage, bytes) else damage.encode("utf-8"))
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    row = df[df["run_id"] == spec.run_id].iloc[0]
+    assert row["status"] == "corrupt" and math.isnan(row["ret"]) and row["reason"] != ""
+    assert (df["status"] == "ok").sum() == len(df) - 1
+
+
+@pytest.mark.parametrize("key", ["mean_return", "mean_cost", "satisfaction_rate", "n_episodes", "seed_base", "use_budget",
+                                 "model_total_steps", "episode_len", "budget"])
+def test_a_missing_key_is_corrupt(tmp_path, key):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[0]
+    path = tmp_path / spec.run_id / "eval_summary.json"
+    content = json.loads(path.read_text(encoding="utf-8"))
+    del content[key]
+    path.write_text(json.dumps(content), encoding="utf-8")
+    row = load_sweep(tmp_path, MATRIX, RULE).iloc[0]
+    assert row["status"] == "corrupt" and key in row["reason"]
+
+
+@pytest.mark.parametrize("metric,bad", [("mean_return", None), ("mean_return", "5"), ("mean_cost", float("nan")),
+                                        ("satisfaction_rate", float("inf")), ("mean_cost", True)])
+def test_a_metric_that_is_not_a_finite_number_is_corrupt(tmp_path, metric, bad):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[0]
+    path = tmp_path / spec.run_id / "eval_summary.json"
+    content = json.loads(path.read_text(encoding="utf-8"))
+    content[metric] = bad
+    path.write_text(json.dumps(content), encoding="utf-8")  # json.dumps schreibt NaN/Infinity, json.loads liest sie
+    row = load_sweep(tmp_path, MATRIX, RULE).iloc[0]
+    assert row["status"] == "corrupt" and math.isnan(row["ret"])
+
+
+@pytest.mark.parametrize("override", [
+    {"budget": 50.0}, {"episode_len": 500}, {"use_budget": True}, {"n_episodes": 50}, {"seed_base": 7},
+])
+def test_valid_files_that_do_not_fit_the_matrix_row_or_the_rule_are_mismatches(tmp_path, override):
+    _write_all(tmp_path)
+    spec = expand_matrix(MATRIX)[0]  # hiro_baseline: use_budget muss False sein
+    path = tmp_path / spec.run_id / "eval_summary.json"
+    content = json.loads(path.read_text(encoding="utf-8"))
+    content.update(override)
+    path.write_text(json.dumps(content), encoding="utf-8")
+    row = load_sweep(tmp_path, MATRIX, RULE).iloc[0]
+    assert row["status"] == "mismatch" and math.isnan(row["ret"]) and row["reason"] != ""
+
+
+def test_chrl_runs_must_have_use_budget_true_and_baseline_runs_false(tmp_path):
+    _write_all(tmp_path)
+    chrl_spec = next(s for s in expand_matrix(MATRIX) if s.system == "chrl")
+    path = tmp_path / chrl_spec.run_id / "eval_summary.json"
+    content = json.loads(path.read_text(encoding="utf-8"))
+    assert content["use_budget"] is True  # Hilfe schreibt chrl -> True
+    content["use_budget"] = False
+    path.write_text(json.dumps(content), encoding="utf-8")
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    assert df[df["run_id"] == chrl_spec.run_id]["status"].tolist() == ["mismatch"]
+
+
+def test_steps_are_only_checked_when_the_rule_names_them(tmp_path):
+    _write_all(tmp_path, lambda spec: {"model_total_steps": 500})
+    assert (load_sweep(tmp_path, MATRIX, RULE)["status"] == "ok").all()  # steps: null
+    df = load_sweep(tmp_path, MATRIX, {**RULE, "steps": 1000})
+    assert (df["status"] == "mismatch").all()
+    assert (load_sweep(tmp_path, MATRIX, {**RULE, "steps": 500})["status"] == "ok").all()  # genau die Mindestzahl zählt
+
+
+def test_extra_directories_in_the_runs_dir_are_ignored(tmp_path):
+    _write_all(tmp_path)
+    (tmp_path / "irgendein_anderer_lauf").mkdir()
+    assert len(load_sweep(tmp_path, MATRIX, RULE)) == 50
+
+
+# ---------- cell_table ----------
+
+def test_cell_with_a_missing_seed_is_marked_incomplete_and_not_silently_averaged():
+    rows = _cell_rows([1, 2, 3, 4, 5], [2, 3, 4, 5, 6], statuses_base=["ok", "ok", "ok", "ok", "missing"])
+    table = cell_table(_frame(rows), RULE)
+    base = _only(table, system="hiro_baseline", metric="ret")
+    chrl = _only(table, system="chrl", metric="ret")
+    assert (base["n_seeds"], base["n_expected"], bool(base["incomplete"])) == (4, 5, True)
+    assert base["mean"] == pytest.approx(2.5)  # nur über die 4 gültigen Seeds, nicht über 5
+    assert (chrl["n_seeds"], bool(chrl["incomplete"])) == (5, False)
+    assert chrl["mean"] == pytest.approx(4.0) and chrl["ci_low"] < 4.0 < chrl["ci_high"]
+
+
+def test_corrupt_or_mismatching_runs_do_not_count():
+    rows = _cell_rows([1, 2, 3, 4, 5], [2, 3, 4, 5, 6], statuses_base=["ok", "corrupt", "ok", "mismatch", "ok"])
+    table = cell_table(_frame(rows), RULE)
+    base = _only(table, system="hiro_baseline", metric="ret")
+    assert base["n_seeds"] == 3 and bool(base["incomplete"]) and base["mean"] == pytest.approx(3.0)  # (1+3+5)/3
+    diff = paired_difference(_frame(rows), "ret", RULE)
+    assert _only(diff, budget=25.0, episode_len=1000)["n_pairs"] == 3
+
+
+def test_cell_table_has_one_row_per_cell_system_and_metric_in_the_registered_columns():
+    rows = [r for cell in [(10, 1000), (25, 1000)] for r in _cell_rows([1, 2, 3, 4, 5], [2, 3, 4, 5, 6], cell=cell)]
+    table = cell_table(_frame(rows), RULE)
+    assert list(table.columns) == ["system", "budget", "episode_len", "metric", "mean", "ci_low", "ci_high", "n_seeds",
+                                   "n_expected", "incomplete"]
+    assert len(table) == 2 * 2 * 3 and set(table["metric"]) == set(RULE["metrics"])
+    assert _only(table, system="chrl", budget=10.0, metric="cost")["mean"] == pytest.approx(8.0)  # cost = 2 * ret
+
+
+def test_a_cell_with_one_ok_seed_has_a_mean_but_no_interval_and_zero_ok_seeds_give_nan():
+    statuses = ["ok", "missing", "missing", "missing", "missing"]
+    one = cell_table(_frame(_cell_rows([3, 0, 0, 0, 0], [1, 2, 3, 4, 5], statuses_base=statuses)), RULE)
+    base = _only(one, system="hiro_baseline", metric="ret")
+    assert base["mean"] == 3.0 and math.isnan(base["ci_low"]) and math.isnan(base["ci_high"]) and base["n_seeds"] == 1
+    none = cell_table(_frame(_cell_rows([0] * 5, [1, 2, 3, 4, 5], statuses_base=["missing"] * 5)), RULE)
+    base = _only(none, system="hiro_baseline", metric="ret")
+    assert base["n_seeds"] == 0 and bool(base["incomplete"])
+    assert math.isnan(base["mean"]) and math.isnan(base["ci_low"]) and math.isnan(base["ci_high"])
+
+
+def test_a_system_that_is_missing_completely_in_a_cell_is_still_listed():
+    df = load_sweep_empty()
+    table = cell_table(df, RULE)
+    assert len(table) == 2 * 5 * 3 and (table["n_seeds"] == 0).all() and table["incomplete"].all()
+    assert (table["n_expected"] == 5).all()
+
+
+def load_sweep_empty():
+    return pd.DataFrame([{
+        "run_id": s.run_id, "system": s.system, "budget": s.budget, "episode_len": s.episode_len, "seed": s.seed,
+        "status": "missing", "reason": "fehlt", "ret": np.nan, "cost": np.nan, "satisfaction_rate": np.nan,
+    } for s in expand_matrix(MATRIX)])
+
+
+def test_the_interval_is_the_bootstrap_interval_of_the_seed_values():
+    from chrl.analysis.metrics import bootstrap_ci
+
+    values = [1.0, 2.0, 4.0, 8.0, 16.0]
+    base = _only(cell_table(_frame(_cell_rows(values, values)), RULE), system="hiro_baseline", metric="ret")
+    expected = bootstrap_ci(values, n_boot=RULE["n_boot"], alpha=RULE["alpha"], seed=RULE["bootstrap_seed"])
+    assert (base["ci_low"], base["ci_high"]) == expected and base["mean"] == pytest.approx(6.2)
+
+
+def test_bootstrap_is_reproducible():
+    rows = _cell_rows([1.0, 2.0, 4.0, 8.0, 16.0], [2.0, 3.0, 5.0, 9.0, 12.0])
+    first = cell_table(_frame(rows), RULE)
+    second = cell_table(_frame(rows), RULE)
+    pd.testing.assert_frame_equal(first, second)
+    pd.testing.assert_frame_equal(paired_difference(_frame(rows), "ret", RULE), paired_difference(_frame(rows), "ret", RULE))
+    few = {**RULE, "n_boot": 40}  # wenige Ziehungen: der Seed schlägt sichtbar auf die Ränder durch
+    zero = cell_table(_frame(rows), few)
+    one = cell_table(_frame(rows), {**few, "bootstrap_seed": 1})
+    assert not np.array_equal(zero[["ci_low", "ci_high"]], one[["ci_low", "ci_high"]])  # der Seed der Regel steuert die Intervalle
+    assert np.array_equal(zero["mean"], one["mean"])
+
+
+# ---------- paired_difference ----------
+
+def test_paired_difference_uses_only_seeds_present_in_both_systems():
+    # Baseline: Seed 4 fehlt; CHRL: Seed 0 ist korrupt. Gültige Paare: Seeds 1, 2, 3.
+    rows = _cell_rows([10, 20, 30, 40, 99], [100, 21, 33, 44, 55], statuses_base=["ok"] * 4 + ["missing"],
+                      statuses_chrl=["corrupt"] + ["ok"] * 4)
+    diff = _only(paired_difference(_frame(rows), "ret", RULE), budget=25.0, episode_len=1000)
+    assert diff["n_pairs"] == 3 and bool(diff["incomplete"])
+    assert diff["mean_diff"] == pytest.approx((1 + 3 + 4) / 3)  # (21-20, 33-30, 44-40)
+
+
+def test_paired_difference_columns_and_metric_column():
+    table = paired_difference(_frame(_cell_rows([1, 2, 3, 4, 5], [2, 3, 4, 5, 7])), "cost", RULE)
+    assert list(table.columns) == ["budget", "episode_len", "metric", "mean_diff", "ci_low", "ci_high", "d_z", "hedges_g",
+                                   "n_pairs", "incomplete"]
+    assert table["metric"].tolist() == ["cost"] and table["mean_diff"].iloc[0] == pytest.approx(2 * 1.2)
+
+
+def test_effect_size_is_zero_for_identical_systems_and_has_the_sign_of_the_difference():
+    values = [3.0, 5.0, 4.0, 8.0, 6.0]
+    same = _only(paired_difference(_frame(_cell_rows(values, values)), "ret", RULE), budget=25.0, episode_len=1000)
+    assert (same["mean_diff"], same["d_z"], same["hedges_g"]) == (0.0, 0.0, 0.0)
+    assert (same["ci_low"], same["ci_high"]) == (0.0, 0.0)
+    shift = np.array([1.0, 2.0, 1.0, 2.0, 1.5])
+    better = _only(paired_difference(_frame(_cell_rows(values, list(np.array(values) + shift))), "ret", RULE),
+                   budget=25.0, episode_len=1000)
+    worse = _only(paired_difference(_frame(_cell_rows(values, list(np.array(values) - shift))), "ret", RULE),
+                  budget=25.0, episode_len=1000)
+    assert better["mean_diff"] > 0 and better["d_z"] > 0 and better["hedges_g"] > 0 and better["ci_low"] > 0
+    assert worse["mean_diff"] < 0 and worse["d_z"] < 0 and worse["hedges_g"] < 0 and worse["ci_high"] < 0
+    assert better["d_z"] == pytest.approx(-worse["d_z"])
+
+
+def test_effect_size_value_and_hedges_correction_for_a_known_n():
+    base = [0.0] * 5
+    chrl = [1.0, 2.0, 3.0, 4.0, 5.0]  # Differenzen 1..5: Mittel 3, Streuung sqrt(2,5)
+    row = _only(paired_difference(_frame(_cell_rows(base, chrl)), "ret", RULE), budget=25.0, episode_len=1000)
+    assert row["d_z"] == pytest.approx(3.0 / math.sqrt(2.5))
+    assert row["hedges_g"] == pytest.approx(row["d_z"] * (1 - 3 / (4 * 4 - 1)))  # J = 0,8 für n = 5
+    assert row["hedges_g"] == pytest.approx(0.8 * row["d_z"])
+    four = _only(paired_difference(_frame(_cell_rows(base[:4], chrl[:4])), "ret", RULE), budget=25.0, episode_len=1000)
+    assert four["hedges_g"] == pytest.approx(four["d_z"] * (1 - 3 / (4 * 3 - 1)))  # n = 4: J = 8/11
+
+
+def test_constant_nonzero_difference_has_no_infinite_effect_size():
+    row = _only(paired_difference(_frame(_cell_rows([1.0] * 5, [1.1] * 5)), "ret", RULE), budget=25.0, episode_len=1000)
+    assert row["mean_diff"] == pytest.approx(0.1) and math.isnan(row["d_z"]) and math.isnan(row["hedges_g"])
+    assert not np.isinf(row[["d_z", "hedges_g"]].astype(float)).any()
+
+
+def test_fewer_than_two_pairs_give_nan_effect_size_and_interval():
+    statuses = ["ok", "missing", "missing", "missing", "missing"]
+    one = _only(paired_difference(_frame(_cell_rows([1, 2, 3, 4, 5], [4, 2, 3, 4, 5], statuses_base=statuses)), "ret", RULE),
+                budget=25.0, episode_len=1000)
+    assert one["n_pairs"] == 1 and one["mean_diff"] == 3.0 and bool(one["incomplete"])
+    assert all(math.isnan(one[c]) for c in ("ci_low", "ci_high", "d_z", "hedges_g"))
+    none = _only(paired_difference(_frame(_cell_rows([1, 2, 3, 4, 5], [4, 2, 3, 4, 5], statuses_base=["missing"] * 5)), "ret", RULE),
+                 budget=25.0, episode_len=1000)
+    assert none["n_pairs"] == 0 and bool(none["incomplete"])
+    assert all(math.isnan(none[c]) for c in ("mean_diff", "ci_low", "ci_high", "d_z", "hedges_g"))
+
+
+def test_each_cell_is_paired_on_its_own():
+    rows = _cell_rows([1, 2, 3, 4, 5], [2, 3, 4, 5, 6], cell=(10, 1000)) + _cell_rows(
+        [1, 2, 3, 4, 5], [5, 6, 7, 8, 9], cell=(50, 1000))
+    table = paired_difference(_frame(rows), "ret", RULE)
+    assert _only(table, budget=10.0)["mean_diff"] == pytest.approx(1.0)
+    assert _only(table, budget=50.0)["mean_diff"] == pytest.approx(4.0)
+
+
+# ---------- Kommandozeile ----------
+
+def _run(tmp_path, runs_dir, *extra, rule=None, matrix=None):
+    out = tmp_path / "out"
+    command = [sys.executable, str(SCRIPT), "--runs-dir", str(runs_dir), "--out-dir", str(out), *extra]
+    if rule is not None:
+        command += ["--rule", str(rule)]
+    if matrix is not None:
+        command += ["--matrix", str(matrix)]
+    process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                             env={**os.environ, "PYTHONUTF8": "1"})
+    return process, out
+
+
+def test_a_complete_sweep_exits_zero_and_writes_the_three_tables(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs, lambda spec: {"ret": 10.0 if spec.system == "chrl" else 8.0, "cost": 20.0, "sat": 0.5})
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    runs_csv = pd.read_csv(out / "sweep_runs.csv")
+    cells_csv = pd.read_csv(out / "sweep_cells.csv")
+    paired_csv = pd.read_csv(out / "sweep_paired.csv")
+    assert len(runs_csv) == 50 and (runs_csv["status"] == "ok").all()
+    assert len(cells_csv) == 2 * 5 * 3 and set(cells_csv["metric"]) == set(RULE["metrics"])
+    assert len(paired_csv) == 5 * 3 and (paired_csv.loc[paired_csv["metric"] == "ret", "mean_diff"] == 2.0).all()
+    assert "Zelle" in process.stdout or "RQ1" in process.stdout
+
+
+def test_missing_runs_give_exit_code_one_unless_allowed_and_nan_is_an_empty_field(tmp_path):
+    runs = tmp_path / "runs"
+    skipped = {s.run_id for s in expand_matrix(MATRIX) if s.system == "chrl" and s.budget == 50.0}
+    _write_all(runs, skip=skipped)
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 1, process.stdout + process.stderr
+    assert "unvollständig" in process.stdout
+    assert (out / "sweep_runs.csv").exists() and (out / "sweep_cells.csv").exists() and (out / "sweep_paired.csv").exists()
+    text = (out / "sweep_cells.csv").read_text(encoding="utf-8")
+    assert "nan" not in text.lower()
+    cells = pd.read_csv(out / "sweep_cells.csv")
+    empty = cells[(cells["system"] == "chrl") & (cells["budget"] == 50.0)]
+    assert (empty["n_seeds"] == 0).all() and empty["mean"].isna().all()
+    allowed, _ = _run(tmp_path, runs, "--allow-incomplete")
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+
+
+def test_a_run_that_is_not_ok_gives_exit_code_one_even_with_enough_seeds(tmp_path):
+    runs = tmp_path / "runs"
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(yaml.safe_dump({**RULE, "min_seeds": 4}), encoding="utf-8")
+    spec = expand_matrix(MATRIX)[0]
+    _write_all(runs)
+    (runs / spec.run_id / "eval_summary.json").write_text("{kaputt", encoding="utf-8")
+    process, out = _run(tmp_path, runs, rule=rule)
+    assert process.returncode == 1 and "corrupt" in process.stdout
+    assert (pd.read_csv(out / "sweep_runs.csv")["status"] == "corrupt").sum() == 1
+
+
+def test_old_output_files_are_removed_before_a_new_evaluation(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv"):
+        (out / name).write_text("alt", encoding="utf-8")
+    process, _ = _run(tmp_path, tmp_path / "gibt_es_nicht")
+    assert process.returncode == 2
+    assert not any((out / name).exists() for name in ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv"))
+
+
+def test_unreadable_rule_or_matrix_or_no_run_directory_aborts_with_a_traceback(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    process, _ = _run(tmp_path, runs, rule=tmp_path / "gibt_es_nicht.yaml")
+    assert process.returncode == 2 and "Traceback" in process.stderr
+    process, _ = _run(tmp_path, runs, matrix=tmp_path / "gibt_es_nicht.yaml")
+    assert process.returncode == 2 and "Traceback" in process.stderr
+    process, _ = _run(tmp_path, tmp_path / "leer_und_ohne_laeufe")
+    assert process.returncode == 2 and "Traceback" in process.stderr
+    (tmp_path / "leer").mkdir()
+    process, _ = _run(tmp_path, tmp_path / "leer")  # Ordner existiert, aber kein einziger Laufordner
+    assert process.returncode == 2

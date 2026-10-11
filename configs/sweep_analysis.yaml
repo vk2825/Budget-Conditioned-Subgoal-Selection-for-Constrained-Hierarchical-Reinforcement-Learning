@@ -1,0 +1,23 @@
+# Vorab festgelegte Auswertungsregel für den Sweep (2 Systeme x 5 Zellen x 5 Seeds), RQ1 und RQ2.
+# Wird vor dem Sweep committet. Ausgewertet nur aus den eval_summary.json der Läufe (scripts/summarize_sweep.py).
+metrics: [ret, cost, satisfaction_rate]   # ret = mean_return, cost = mean_cost der deterministischen Bewertung
+alpha: 0.05                   # Bootstrap-Intervall 95 %
+n_boot: 10000
+bootstrap_seed: 0             # macht die Intervalle reproduzierbar
+min_seeds: 5                  # weniger gültige Seeds (Paare) in einer Zelle: Zelle gilt als unvollständig
+
+# Eine Bewertung zählt nur, wenn sie zu diesen Angaben passt (sonst Status mismatch):
+n_episodes: 100
+seed_base: 1000000
+steps: null                   # Mindestzahl Trainingsschritte; wird mit der Schrittzahl des Sweeps festgelegt, bis dahin keine Prüfung
+
+# Zellen der Fragestellungen (alle müssen in configs/sweep.yaml stehen und zusammen die ganze Matrix abdecken):
+rq1_cell: {budget: 25, episode_len: 1000}
+rq2_budget_cells:             # Skalierung mit dem Budget (T = 1000)
+  - {budget: 10, episode_len: 1000}
+  - {budget: 25, episode_len: 1000}
+  - {budget: 50, episode_len: 1000}
+rq2_length_cells:             # Skalierung mit der Episodenlänge (B = 25)
+  - {budget: 25, episode_len: 500}
+  - {budget: 25, episode_len: 1000}
+  - {budget: 25, episode_len: 2000}
