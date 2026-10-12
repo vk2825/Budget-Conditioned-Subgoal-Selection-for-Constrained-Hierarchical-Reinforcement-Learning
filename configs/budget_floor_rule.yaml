@@ -1,0 +1,10 @@
+# Entscheidungsregel für den Test der Untergrenze von b_t/B (CHRL, B = 10, T = 1000, k = 25, 3 Seeds, 500 000 Schritte).
+# Vor den Ergebnissen festgelegt und committet; Begründung und Grenzen des Tests im Protokoll (Eintrag 43). Logik: siehe
+# src/chrl/analysis/budget_floor.py. Kurz: Abbrüche entscheiden zuerst; sonst zählt ein Unterschied nur, wenn er größer ist als
+# die Streuung zwischen den Seeds; ohne messbaren Unterschied gilt die Grenze (Schutz vor dem gemessenen Ausreißerbereich).
+epochs: 25            # 500 000 Schritte / 20 000 je Epoche; weniger Epochen = Lauf unvollständig
+first_epoch: 15       # ausgewertet werden die Epochen 15 bis 24 (der Multiplikator setzt in Epoche 11 ein)
+last_epoch: 24
+sd_factor: 1.0        # "deutlich" = Abstand der Mittelwerte größer als sd_factor mal die größere Seed-Streuung beider Gruppen
+floor: -1.0           # getestete Untergrenze (nur zur Dokumentation; gesetzt wird sie mit --hiro-set budget_floor=-1)
+expected_runs: 3      # Läufe je Variante
