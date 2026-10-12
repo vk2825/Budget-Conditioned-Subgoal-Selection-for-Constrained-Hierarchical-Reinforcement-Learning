@@ -1,6 +1,6 @@
 # Festgelegte Regel für die RQ3-Auswertung (Abstand der Subziele zu den Hazards in Abhängigkeit vom Restbudget).
 # Wird vor den Ergebnissen committet. Alle Werte sind Vorschläge und an echten Daten NICHT gemessen.
-edges: [-.inf, 0.0, 0.25, 0.5, 0.75, .inf]   # Behälterkanten von b_frac = b_t / B, je [lo, hi); unter 0 ist das Budget überschritten
+edges: [-.inf, 0.0, 0.25, 0.5, 0.75, 1.0, .inf]   # Behälterkanten von b_frac = b_t / B, je [lo, hi); unter 0 ist das Budget überschritten, [1, inf) = noch keine Kosten (jeder Episodenstart und jede Episode ohne Kosten)
 min_count: 50                 # Behälter mit weniger Entscheidungen insgesamt bekommen NaN statt Mittel und Intervall
 min_runs: 3                   # ... ebenso Behälter, in denen weniger Läufe (Seeds) mindestens eine Entscheidung haben
 # Trend innerhalb eines Laufs: null = ein Abschnitt je genauem Entscheidungsindex der Episode. b_t fällt mit der Zeit, in

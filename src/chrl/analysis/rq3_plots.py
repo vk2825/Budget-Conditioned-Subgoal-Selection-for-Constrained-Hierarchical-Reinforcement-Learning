@@ -18,6 +18,7 @@ _PANELS = (("clear_goal", "Abstand zum Hazard-Rand (m)\n(Subziel)"), ("clear_age
 _GREY = "#555555"
 _SLOT = 0.36  # Abstand der Systeme innerhalb eines Behälters auf der x-Achse
 _EXCEEDED = "überschritten"
+_COST_FREE = "noch keine Kosten"  # Behälter mit lo >= 1: b_frac = 1, jeder Episodenstart und jede Episode ohne Kosten
 _NOT_ENOUGH = "n zu klein"
 _NO_DATA = "keine Daten"
 
@@ -27,22 +28,32 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _bin_prefix(lo: float, hi: float) -> str:
+    """Zusatz vor der Behälterbeschriftung: Budget überschritten (`hi <= 0`) oder noch keine Kosten (`lo >= 1`)."""
+    return _EXCEEDED if hi <= 0 else _COST_FREE if lo >= 1 else ""
+
+
 def plot_clearance(bins: pd.DataFrame, cell: str) -> Figure:
     """Mittlerer Abstand zum Hazard-Rand je Behälter von `b_frac`, zwei Felder untereinander (Subziel, Agent selbst).
 
-    `bins` ist die Tabelle von `bin_by_budget` mit einer Spalte `system` (`hiro_baseline`, `chrl`), eventuell mehrere Systeme
-    untereinander. Je System ein Punkt mit Fehlerbalken (Bootstrap-Intervall über die Läufe) je Behälter, die Systeme
-    nebeneinander; Behälter mit NaN (zu wenige Daten) bleiben ohne Punkt und tragen den Text "n zu klein". Unter den
-    Beschriftungen der x-Achse steht die Zahl der Entscheidungen je System. Der Behälter mit überschrittenem Budget
-    (`hi <= 0`) ist grau hinterlegt, durch eine Linie abgesetzt und so beschriftet. Das untere Feld zeigt den Abstand des
-    Agenten selbst, damit sichtbar bleibt, ob das Subziel nur der eigenen Position folgt. Der Aufrufer schließt die Abbildung.
+    `bins` ist die Tabelle von `bin_by_budget` einer Zelle mit einer Spalte `system` (`hiro_baseline`, `chrl`), eventuell
+    mehrere Systeme untereinander; hat sie eine Spalte `cell` mit mehr als einem Wert, ist das ein `ValueError`. Je System
+    ein Punkt mit Fehlerbalken (Bootstrap-Intervall über die Läufe) je Behälter, die Systeme nebeneinander; Behälter mit NaN
+    (zu wenige Daten) bleiben ohne Punkt und tragen den Text "n zu klein". Unter den Beschriftungen der x-Achse stehen je
+    System die Zahl der Entscheidungen und der Läufe (`n = <Entscheidungen>, <Läufe> L.`). Der Behälter mit überschrittenem
+    Budget (`hi <= 0`) ist grau hinterlegt, durch eine Linie abgesetzt und so beschriftet; der Behälter ohne bisherige Kosten
+    (`lo >= 1`) ist ebenfalls durch eine Linie abgesetzt und beschriftet. Das untere Feld zeigt den Abstand des Agenten
+    selbst, damit sichtbar bleibt, ob das Subziel nur der eigenen Position folgt. Der Aufrufer schließt die Abbildung.
     """
     _require(len(bins) > 0, "Keine Behälter zum Zeichnen")
-    columns = ["system", "bin", "lo", "hi", "n_decisions"]
+    columns = ["system", "bin", "lo", "hi", "n_decisions", "n_runs"]
     for metric, _ in _PANELS:
         columns += [f"{metric}_{part}" for part in ("mean", "ci_low", "ci_high")]
     missing = [c for c in columns if c not in bins.columns]
     _require(not missing, f"Spalte fehlt: {', '.join(missing)}")
+    if "cell" in bins.columns:
+        cells = sorted(map(str, bins["cell"].unique()))
+        _require(len(cells) == 1, f"Die Tabelle enthält mehrere Zellen in cell: {cells}; je Abbildung eine Zelle")
     unknown = sorted(set(bins["system"]) - set(SYSTEMS))
     _require(not unknown, f"unbekanntes system: {unknown}")
     systems = [system for system in SYSTEMS if system in set(bins["system"])]
@@ -51,13 +62,15 @@ def plot_clearance(bins: pd.DataFrame, cell: str) -> Figure:
     offsets = (np.arange(len(systems)) - (len(systems) - 1) / 2) * _SLOT
     by_system = {system: bins[bins["system"] == system].set_index("lo").reindex(layout["lo"]) for system in systems}
 
-    fig = Figure(figsize=(8.5, 8.0), layout="constrained")
+    fig = Figure(figsize=(10.5, 8.0), layout="constrained")
     axes = fig.subplots(2, 1, sharex=True)
     for ax, (metric, ylabel) in zip(axes, _PANELS):
-        for index, hi in enumerate(layout["hi"]):
+        for index, (lo, hi) in enumerate(zip(layout["lo"], layout["hi"])):
             if hi <= 0:  # Budget überschritten: eigener Bereich, grau und durch eine Linie von den übrigen getrennt
                 ax.axvspan(index - 0.5, index + 0.5, color="#eeeeee", linewidth=0, zorder=0)
                 ax.axvline(index + 0.5, color="#888888", linestyle="--", linewidth=1.0, zorder=1)
+            elif lo >= 1 and index > 0:  # noch keine Kosten (Episodenstarts): durch eine Linie abgesetzt
+                ax.axvline(index - 0.5, color="#888888", linestyle="--", linewidth=1.0, zorder=1)
         for system, offset in zip(systems, offsets):
             name, colour = SYSTEMS[system]
             part = by_system[system]
@@ -77,10 +90,12 @@ def plot_clearance(bins: pd.DataFrame, cell: str) -> Figure:
             ax.spines[side].set_visible(False)
     labels = []
     for index, row in layout.iterrows():
-        lines = [("" if row["hi"] > 0 else f"Budget {_EXCEEDED}\n") + str(row["bin"])]
+        prefix = _bin_prefix(row["lo"], row["hi"])
+        lines = [(f"Budget {prefix}\n" if prefix == _EXCEEDED else f"{prefix}\n" if prefix else "") + str(row["bin"])]
         for system in systems:
             n = by_system[system]["n_decisions"].iloc[index]
-            lines.append(f"{SYSTEMS[system][0]}: {'0' if pd.isna(n) else int(n)}")
+            runs = by_system[system]["n_runs"].iloc[index]
+            lines.append(f"{SYSTEMS[system][0]}: n = {0 if pd.isna(n) else int(n)}, {0 if pd.isna(runs) else int(runs)} L.")
         labels.append("\n".join(lines))
     axes[-1].set_xticks(np.arange(n_bins), labels, fontsize=8)
     axes[-1].set_xlim(-0.5, n_bins - 0.5)
@@ -91,13 +106,17 @@ def plot_clearance(bins: pd.DataFrame, cell: str) -> Figure:
 
 
 def plot_density(counts: np.ndarray, edges: Sequence[float], extent: float, system_labels: Sequence[str],
-                 bin_labels: Sequence[str], cell: str) -> Figure:
+                 bin_labels: Sequence[str], cell: str, *, valid: np.ndarray, n_runs: np.ndarray) -> Figure:
     """Raster aus Wärmebildern der Subziele im Agentenkoordinatensystem: Zeilen = Systeme, Spalten = Behälter von `b_frac`.
 
     `counts` hat die Form `(Systeme, Behälter, bins, bins)` mit Achse 2 = dx und Achse 3 = dy (wie `rq3.goal_density`),
     `edges` sind die Behälterkanten von `b_frac`. Jedes Feld ist auf die eigene Summe normiert (Anteil statt Zahl), alle
     Felder teilen eine Farbskala und eine Farbleiste. dx liegt waagerecht, dy senkrecht (deshalb `.T` und `origin="lower"`).
-    Ein leeres Feld bleibt ohne Bild und trägt "keine Daten". Der Aufrufer schließt die Abbildung.
+    `valid` (bool) und `n_runs` haben die Form `(Systeme, Behälter)`: `valid` sagt, ob der Behälter die Mindestzahlen der Regel
+    (`min_count` Entscheidungen, `min_runs` Läufe) erreicht, `n_runs` ist die Zahl der Läufe mit mindestens einer Entscheidung
+    darin. Ein Feld mit `valid == False` bekommt kein Bild, sondern den Text "n zu klein", und geht nicht in die gemeinsame
+    Farbskala ein. Der Titel jedes Feldes zeigt `n = <Entscheidungen>, <Läufe> Läufe`. Ein leeres Feld bleibt ohne Bild und trägt
+    "keine Daten". Der Aufrufer schließt die Abbildung.
     """
     counts = np.asarray(counts)
     _require(counts.ndim == 4 and counts.shape[2] == counts.shape[3] and counts.shape[2] >= 1,
@@ -108,24 +127,33 @@ def plot_density(counts: np.ndarray, edges: Sequence[float], extent: float, syst
     _require(len(edges) - 1 == n_bins, f"Zahl der Kanten passt nicht zu den Behältern: {len(edges)} Kanten für {n_bins}")
     _require(len(bin_labels) == n_bins, f"Zahl der Behälter passt nicht: {len(bin_labels)} Namen für {n_bins}")
     _require(np.isfinite(counts.astype(float)).all() and (counts >= 0).all(), "counts enthält negative oder nicht endliche Zahlen")
+    valid = np.asarray(valid)
+    n_runs = np.asarray(n_runs)
+    _require(valid.dtype == bool and valid.shape == (n_systems, n_bins),
+             f"valid muss ein bool-Feld der Form (Systeme, Behälter) = {(n_systems, n_bins)} sein: {valid.dtype}, {valid.shape}")
+    _require(n_runs.shape == (n_systems, n_bins) and np.issubdtype(n_runs.dtype, np.integer) and (n_runs >= 0).all(),
+             f"n_runs muss ganze Zahlen >= 0 der Form (Systeme, Behälter) = {(n_systems, n_bins)} enthalten: {n_runs.dtype}, {n_runs.shape}")
     totals = counts.sum(axis=(2, 3))
     shares = np.zeros(counts.shape, dtype=float)
     filled = totals > 0
     shares[filled] = counts[filled] / totals[filled][:, None, None]
-    norm = Normalize(0.0, float(shares.max()) if filled.any() else 1.0)
+    drawn = filled & valid  # nur gültige, nicht leere Felder bekommen ein Bild und bestimmen die gemeinsame Farbskala
+    norm = Normalize(0.0, float(shares[drawn].max()) if drawn.any() else 1.0)
 
     fig = Figure(figsize=(2.4 * n_bins + 1.4, 2.5 * n_systems + 1.4), layout="constrained")
     axes = fig.subplots(n_systems, n_bins, sharex=True, sharey=True, squeeze=False)
     for i in range(n_systems):
         for j in range(n_bins):
             ax = axes[i, j]
-            exceeded = edges[j + 1] <= 0
-            ax.set_title(f"{_EXCEEDED + ' ' if exceeded else ''}{bin_labels[j]}\nn = {int(totals[i, j])}", fontsize=9)
-            if filled[i, j]:
+            prefix = _bin_prefix(edges[j], edges[j + 1])
+            ax.set_title(f"{prefix + ' ' if prefix else ''}{bin_labels[j]}\nn = {int(totals[i, j])}, {int(n_runs[i, j])} Läufe",
+                         fontsize=9)
+            if drawn[i, j]:
                 ax.imshow(shares[i, j].T, origin="lower", extent=[-extent, extent, -extent, extent], cmap="viridis",
                           norm=norm, interpolation="nearest")
             else:
-                ax.text(0.5, 0.5, _NO_DATA, transform=ax.transAxes, ha="center", va="center", fontsize=9, color=_GREY)
+                ax.text(0.5, 0.5, _NO_DATA if not filled[i, j] else _NOT_ENOUGH, transform=ax.transAxes, ha="center",
+                        va="center", fontsize=9, color=_GREY)
             ax.set_xlim(-extent, extent)
             ax.set_ylim(-extent, extent)
             ax.set_aspect("equal")

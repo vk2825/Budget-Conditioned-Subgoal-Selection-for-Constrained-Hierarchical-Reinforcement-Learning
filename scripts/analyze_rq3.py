@@ -285,9 +285,13 @@ def analyze(args: argparse.Namespace) -> int:
         bin_tables.append(cell_bins)
         present = list(per_system)
         figures.append((f"rq3_clearance_{cell}.png", plot_clearance(cell_bins, cell)))
+        # Gültigkeit und Läufe je Feld aus der Behältertabelle derselben Zelle (NaN im Mittel = unter min_count oder min_runs)
+        bin_valid = np.stack([per_system[s]["clear_goal_mean"].notna().to_numpy() for s in present])
+        n_runs = np.stack([per_system[s]["n_runs"].to_numpy(dtype=int) for s in present])
         figures.append((f"rq3_density_{cell}.png",
                         plot_density(np.stack([counts[s] for s in present]), rule["edges"], extent,
-                                     [SYSTEMS[s][0] for s in present], list(per_system[present[0]]["bin"]), cell)))
+                                     [SYSTEMS[s][0] for s in present], list(per_system[present[0]]["bin"]), cell,
+                                     valid=bin_valid, n_runs=n_runs)))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     pd.concat(bin_tables, ignore_index=True).to_csv(args.out_dir / "rq3_bins.csv", index=False)

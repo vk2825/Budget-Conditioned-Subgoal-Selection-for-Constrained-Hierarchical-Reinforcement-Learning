@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import json
 import math
@@ -92,7 +93,7 @@ def write_sweep(root: Path, mat=None, drains=None, skip=(), summary_over=None, t
 
 
 def write_rule(path: Path, **over) -> Path:
-    rule = {**RULE, "edges": [-math.inf, 0.0, 0.25, 0.5, 0.75, math.inf], "min_count": 5, "n_boot": 200, **over}
+    rule = {**RULE, "min_count": 5, "n_boot": 200, **over}  # Behälterkanten wie in der Regel
     path.write_text(yaml.safe_dump(rule), encoding="utf-8")
     return path
 
@@ -133,11 +134,14 @@ def test_bins_table_has_system_cell_and_the_library_columns_for_every_bin(ok_run
     bins = pd.read_csv(out / "rq3_bins.csv")
     assert list(bins.columns)[:7] == ["system", "cell", "bin", "lo", "hi", "n_decisions", "n_runs"]
     assert "clear_goal_mean" in bins.columns and "clear_delta_ci_high" in bins.columns
-    assert len(bins) == 2 * 5 and set(bins["cell"]) == {CELL} and set(bins["system"]) == {"hiro_baseline", "chrl"}
+    assert len(bins) == 2 * 6 and set(bins["cell"]) == {CELL} and set(bins["system"]) == {"hiro_baseline", "chrl"}
     assert bins.groupby("system")["n_decisions"].sum().to_dict() == {"hiro_baseline": 12 * 40 * 5, "chrl": 12 * 40 * 5}
     chrl = bins[bins["system"] == "chrl"].set_index("bin")
-    # CHRL: Abstand 2 - b_frac + Rauschen; im Behälter [0.75, inf) liegt der Abstand zwischen 1 und 1,25
-    assert 1.0 <= chrl.loc["[0.75, inf)", "clear_goal_mean"] <= 1.25 and chrl.loc["[-inf, 0)", "clear_goal_mean"] > 2.0
+    # CHRL: Abstand 2 - b_frac + Rauschen; in [0.75, 1) liegt er zwischen 1 und 1,25, in [1, inf) bei genau 1
+    assert 1.0 < chrl.loc["[0.75, 1)", "clear_goal_mean"] <= 1.25 and chrl.loc["[-inf, 0)", "clear_goal_mean"] > 2.0
+    assert chrl.loc["[1, inf)", "clear_goal_mean"] == pytest.approx(1.0, abs=1e-3)
+    # b_frac = 1: Entscheidung 0 jeder der 12 Episoden und die übrigen 39 der Episode ohne Verbrauch, je Lauf
+    assert chrl.loc["[1, inf)", "n_decisions"] == (12 + 39) * 5 and chrl.loc["[1, inf)", "n_runs"] == 5
 
 
 def test_trends_table_has_one_row_per_run_metric_and_range(ok_run):
@@ -215,7 +219,7 @@ def test_the_density_table_counts_every_decision_once_at_the_expected_cells(ok_r
     density = pd.read_csv(out / "rq3_density.csv")
     assert list(density.columns) == ["system", "cell", "bin", "ix", "iy", "count"]
     assert density.groupby("system")["count"].sum().to_dict() == {"hiro_baseline": 2400, "chrl": 2400}
-    assert len(density) == 2 * 5 * 20 * 20 and density["ix"].max() == 19 and density["iy"].max() == 19
+    assert len(density) == 2 * 6 * 20 * 20 and density["ix"].max() == 19 and density["iy"].max() == 19
     for system, (ix, iy) in (("chrl", (16, 3)), ("hiro_baseline", (3, 16))):  # dx waagerecht (ix), dy senkrecht (iy)
         part = density[(density["system"] == system) & (density["count"] > 0)]
         assert set(zip(part["ix"], part["iy"])) == {(ix, iy)}
@@ -405,6 +409,40 @@ def test_nan_trends_carry_the_reason_and_are_counted_on_stdout(tmp_path):
     assert result["primary"]["result"]["n_pairs"] == 3 and result["primary"]["result"]["incomplete"] is True
     assert result["primary"]["result"]["n_chrl"] == 3
     assert any("clear_goal" in w and "Trend" in w for w in result["warnings"])
+
+
+# ---------- Maskierung der Abbildungen ----------
+
+def _load_script():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("analyze_rq3_script", SCRIPT)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)  # ohne __main__: main() läuft nicht
+    return script
+
+
+def test_the_density_figure_gets_validity_and_run_counts_from_the_bins_table(tmp_path, monkeypatch):
+    # min_count 50: der Behälter [-inf, 0) hat je System nur 45 Entscheidungen (9 je Lauf) und wird maskiert
+    write_sweep(tmp_path / "runs")
+    matrix_file = tmp_path / "matrix.yaml"
+    matrix_file.write_text(yaml.safe_dump(matrix()), encoding="utf-8")
+    script = _load_script()
+    calls = []
+    real = script.plot_density
+    monkeypatch.setattr(script, "plot_density", lambda *args, **kwargs: calls.append(kwargs) or real(*args, **kwargs))
+    args = argparse.Namespace(runs_dir=tmp_path / "runs", matrix=matrix_file, sweep_rule=REPO / "configs" / "sweep_analysis.yaml",
+                              rule=write_rule(tmp_path / "rule.yaml", min_count=50), out_dir=tmp_path / "out",
+                              allow_incomplete=False)
+    assert script.analyze(args) == 0
+    assert len(calls) == 1
+    bins = pd.read_csv(tmp_path / "out" / "rq3_bins.csv")
+    expected_valid = np.stack([bins.loc[bins["system"] == s, "clear_goal_mean"].notna().to_numpy() for s in ("hiro_baseline", "chrl")])
+    expected_runs = np.stack([bins.loc[bins["system"] == s, "n_runs"].to_numpy() for s in ("hiro_baseline", "chrl")])
+    assert calls[0]["valid"].dtype == bool and np.array_equal(calls[0]["valid"], expected_valid)
+    assert np.array_equal(calls[0]["n_runs"], expected_runs)
+    assert not calls[0]["valid"][:, 0].any() and calls[0]["valid"][:, 1:].all()  # nur der Behälter [-inf, 0) ist zu klein
+    assert (bins.loc[bins["bin"] == "[-inf, 0)", "n_decisions"] == 45).all()
 
 
 # ---------- mehrere Zellen ----------

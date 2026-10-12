@@ -39,7 +39,7 @@ def _bin(table, label_lo):
 
 def test_committed_rule_has_the_registered_values():
     assert RULE == {
-        "edges": [-math.inf, 0.0, 0.25, 0.5, 0.75, math.inf], "min_count": 50, "min_runs": 3, "time_bins": None,
+        "edges": [-math.inf, 0.0, 0.25, 0.5, 0.75, 1.0, math.inf], "min_count": 50, "min_runs": 3, "time_bins": None,
         "metrics": ["clear_goal", "clear_delta"],
         "trend_ranges": {"all": {"min_b_frac": None, "max_b_frac": None},
                          "nonnegative": {"min_b_frac": 0.0, "max_b_frac": None},
@@ -50,6 +50,15 @@ def test_committed_rule_has_the_registered_values():
     }
     assert RULE["hypothesis_confirmed"] is False  # bleibt false, bis die Erwartung bestätigt ist
     assert RULE["primary_metric"] in RULE["metrics"] and RULE["primary_range"] in RULE["trend_ranges"]
+
+
+def test_the_committed_edges_give_the_cost_free_decisions_their_own_bin():
+    # b_frac = 1,0 (jeder Episodenstart, jede Episode ohne Kosten) liegt allein in [1, inf), nicht mehr in [0.75, ...)
+    rows = [(1.0, 9.0, 0.0)] * 4 + [(0.9, 1.0, 0.0)] * 2 + [(0.75, 1.0, 0.0)]
+    table = bin_by_budget(_runs({"r0": rows}), RULE["edges"], min_count=1, min_runs=1, **BOOT)
+    assert table["bin"].tolist()[-2:] == ["[0.75, 1)", "[1, inf)"]
+    assert table["n_decisions"].tolist() == [0, 0, 0, 0, 3, 4]
+    assert table["clear_goal_mean"].tolist()[-2:] == [1.0, 9.0]
 
 
 
