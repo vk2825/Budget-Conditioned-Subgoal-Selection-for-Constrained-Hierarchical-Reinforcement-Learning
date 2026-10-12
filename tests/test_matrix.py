@@ -13,10 +13,49 @@ def _load(name):
     return yaml.safe_load((CONFIGS / name).read_text(encoding="utf-8"))
 
 
-def test_sweep_has_50_unique_runs():
-    runs = expand_matrix(_load("sweep.yaml"))
-    assert len(runs) == 50
-    assert len({r.run_id for r in runs}) == 50
+def test_sweep_has_100_unique_runs_of_ten_seeds():
+    cfg = _load("sweep.yaml")
+    runs = expand_matrix(cfg)
+    assert len(runs) == 100
+    assert len({r.run_id for r in runs}) == 100
+    assert cfg["seeds"] == list(range(10)) and {r.seed for r in runs} == set(range(10))
+
+
+def test_sweep_is_seed_major_the_first_ten_runs_are_all_systems_and_cells_of_seed_zero():
+    cfg = _load("sweep.yaml")
+    runs = expand_matrix(cfg)
+    expected = [f"{system}_B{cell['budget']:g}_T{cell['episode_len']}_s0"
+                for cell in cfg["cells"] for system in cfg["systems"]]
+    assert [r.run_id for r in runs[:10]] == expected
+    assert [r.seed for r in runs] == sorted(r.seed for r in runs)  # Seeds blockweise aufsteigend
+    assert expected[:2] == ["hiro_baseline_B10_T1000_s0", "chrl_B10_T1000_s0"]
+
+
+def _small(**extra):
+    return {"systems": ["a", "b"], "cells": [{"budget": 10, "episode_len": 100}, {"budget": 25, "episode_len": 100}],
+            "seeds": [0, 1], **extra}
+
+
+def test_default_order_is_system_major_and_unchanged():
+    ids = [r.run_id for r in expand_matrix(_small())]
+    assert ids == ["a_B10_T100_s0", "a_B10_T100_s1", "a_B25_T100_s0", "a_B25_T100_s1",
+                   "b_B10_T100_s0", "b_B10_T100_s1", "b_B25_T100_s0", "b_B25_T100_s1"]
+    assert [r.run_id for r in expand_matrix(_small(order="system_major"))] == ids
+
+
+def test_seed_major_runs_seeds_then_cells_then_systems():
+    ids = [r.run_id for r in expand_matrix(_small(order="seed_major"))]
+    assert ids == ["a_B10_T100_s0", "b_B10_T100_s0", "a_B25_T100_s0", "b_B25_T100_s0",
+                   "a_B10_T100_s1", "b_B10_T100_s1", "a_B25_T100_s1", "b_B25_T100_s1"]
+
+
+def test_both_orders_contain_the_same_runs():
+    assert sorted(r.run_id for r in expand_matrix(_small(order="seed_major"))) ==         sorted(r.run_id for r in expand_matrix(_small()))
+
+
+def test_unknown_order_is_rejected_with_a_clear_message():
+    with pytest.raises(ValueError, match="order"):
+        expand_matrix(_small(order="cell_major"))
 
 
 def test_run_id_format():

@@ -160,3 +160,14 @@ def test_a_k_that_does_not_divide_an_episode_length_is_caught_before_any_run_sta
     process = _dry_run(tmp_path, (CONFIGS / "sweep.yaml").read_text(encoding="utf-8"),
                        "k: 7\ngoal_scale: 2.0\nrelabel_candidates: 6\nrelabel_std: 0.5\n")
     assert process.returncode != 0 and "k=7" in process.stdout + process.stderr
+
+
+def test_dry_run_of_the_committed_sweep_lists_100_runs_with_both_systems_of_seed_zero_first(tmp_path):
+    process = _dry_run(tmp_path, (CONFIGS / "sweep.yaml").read_text(encoding="utf-8"))
+    assert process.returncode == 0, process.stdout + process.stderr
+    lines = process.stdout.splitlines()
+    assert len(lines) == 100
+    first_ten = [line.split() for line in lines[:10]]
+    assert {words[words.index("--seed") + 1] for words in first_ten} == {"0"}
+    assert [("--use-budget" in words) for words in first_ten] == [False, True] * 5  # Baseline vor CHRL in jeder Zelle
+    assert {words[words.index("--seed") + 1] for words in (line.split() for line in lines[10:20])} == {"1"}

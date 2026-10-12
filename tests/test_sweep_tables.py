@@ -19,6 +19,7 @@ SCRIPT = REPO / "scripts" / "summarize_sweep.py"
 MATRIX = yaml.safe_load((REPO / "configs" / "sweep.yaml").read_text(encoding="utf-8"))
 RULE = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))
 CELL = (25.0, 1000)
+N_RUNS = len(expand_matrix(MATRIX))  # 2 Systeme x 5 Zellen x 10 Seeds
 
 
 # ---------- Hilfen ----------
@@ -60,7 +61,7 @@ def _write_run(root: Path, spec, train=None, **over):
 
 
 def _write_all(root: Path, value=lambda spec: {}, skip=(), train=lambda spec: {}):
-    """Alle 50 Läufe der Matrix; `value(spec)` liefert Überschreibungen der Bewertung, `train(spec)` der summary.json,
+    """Alle Läufe der Matrix (N_RUNS); `value(spec)` liefert Überschreibungen der Bewertung, `train(spec)` der summary.json,
     `skip` sind run_ids ohne Ordner."""
     for spec in expand_matrix(MATRIX):
         if spec.run_id not in skip:
@@ -235,7 +236,7 @@ def test_steps_are_only_checked_when_the_rule_names_them_and_must_be_equal(tmp_p
 def test_extra_directories_in_the_runs_dir_are_ignored(tmp_path):
     _write_all(tmp_path)
     (tmp_path / "irgendein_anderer_lauf").mkdir()
-    assert len(load_sweep(tmp_path, MATRIX, RULE)) == 50
+    assert len(load_sweep(tmp_path, MATRIX, RULE)) == N_RUNS
 
 
 # ---------- Gültigkeitskette: Training, Tabellen, Version, einheitliche Matrix ----------
@@ -270,7 +271,7 @@ def test_a_run_without_its_model_is_stale(tmp_path):
     df = load_sweep(tmp_path, MATRIX, RULE)
     row = _row(df, spec)
     assert row["status"] == "stale" and "model.pt" in row["reason"] and math.isnan(row["ret"])
-    assert (df["status"] == "ok").sum() == 49
+    assert (df["status"] == "ok").sum() == N_RUNS - 1
 
 
 def test_a_run_whose_model_changed_after_the_evaluation_is_stale(tmp_path):
@@ -295,7 +296,7 @@ def test_a_run_whose_training_steps_differ_from_the_evaluation_is_stale(tmp_path
     df = load_sweep(tmp_path, MATRIX, RULE)
     row = _row(df, spec)
     assert row["status"] == "stale" and "total_steps" in row["reason"] and "999" in row["reason"]
-    assert (df["status"] == "ok").sum() == 49
+    assert (df["status"] == "ok").sum() == N_RUNS - 1
 
 
 @pytest.mark.parametrize("prefix", ["episodes", "decisions"])
@@ -342,7 +343,7 @@ def test_each_model_is_read_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "read_bytes", counting)
     assert (load_sweep(tmp_path, MATRIX, RULE)["status"] == "ok").all()
-    assert reads.count("model.pt") == 50
+    assert reads.count("model.pt") == N_RUNS
 
 
 def test_an_evaluation_of_another_evaluator_version_is_a_mismatch(tmp_path):
@@ -351,8 +352,8 @@ def test_an_evaluation_of_another_evaluator_version_is_a_mismatch(tmp_path):
     df = load_sweep(tmp_path, MATRIX, RULE)
     row = _row(df, spec)
     assert row["status"] == "mismatch" and "eval_version" in row["reason"]
-    assert (df["status"] == "ok").sum() == 49
-    assert (load_sweep(tmp_path, MATRIX, {**RULE, "eval_version": 2})["status"] == "mismatch").sum() == 49
+    assert (df["status"] == "ok").sum() == N_RUNS - 1
+    assert (load_sweep(tmp_path, MATRIX, {**RULE, "eval_version": 2})["status"] == "mismatch").sum() == N_RUNS - 1
 
 
 @pytest.mark.parametrize("key,stored,other", [("k", 25, 10), ("goal_scale", 0.75, 0.5),
@@ -387,7 +388,7 @@ def test_uniformity_is_checked_only_among_runs_that_are_otherwise_ok(tmp_path):
     _write_all(tmp_path, lambda spec: {"hiro_config_hash": "0ther1", "n_episodes": 50} if spec == odd else {})
     df = load_sweep(tmp_path, MATRIX, RULE)
     assert _row(df, odd)["status"] == "mismatch" and "hiro_config_hash" not in _row(df, odd)["reason"]
-    assert (df["status"] == "ok").sum() == 49
+    assert (df["status"] == "ok").sum() == N_RUNS - 1
 
 
 # ---------- cell_table ----------
@@ -436,7 +437,7 @@ def test_a_system_that_is_missing_completely_in_a_cell_is_still_listed():
     df = load_sweep_empty()
     table = cell_table(df, RULE)
     assert len(table) == 2 * 5 * 3 and (table["n_seeds"] == 0).all() and table["incomplete"].all()
-    assert (table["n_expected"] == 5).all()
+    assert (table["n_expected"] == len(MATRIX["seeds"])).all()
 
 
 def load_sweep_empty():
@@ -663,7 +664,7 @@ def test_a_complete_sweep_exits_zero_and_writes_the_three_tables(tmp_path):
     runs_csv = pd.read_csv(out / "sweep_runs.csv")
     cells_csv = pd.read_csv(out / "sweep_cells.csv")
     paired_csv = pd.read_csv(out / "sweep_paired.csv")
-    assert len(runs_csv) == 50 and (runs_csv["status"] == "ok").all()
+    assert len(runs_csv) == N_RUNS and (runs_csv["status"] == "ok").all()
     assert len(cells_csv) == 2 * 5 * 3 and set(cells_csv["metric"]) == set(RULE["metrics"])
     assert len(paired_csv) == 5 * 3 and (paired_csv.loc[paired_csv["metric"] == "ret", "mean_diff"] == 2.0).all()
     assert "Zelle" in process.stdout or "RQ1" in process.stdout
@@ -672,16 +673,19 @@ def test_a_complete_sweep_exits_zero_and_writes_the_three_tables(tmp_path):
 
 def test_the_summary_prints_the_t_interval_hedges_g_and_the_effect_of_the_rq1_cell(tmp_path):
     runs = tmp_path / "runs"
-    _write_all(runs, lambda spec: {"ret": 8.0 + (spec.seed + 1 if spec.system == "chrl" else 0)})  # Differenzen 1..5
+    # Differenzen 1..5, zweimal (10 Seeds): Mittel 3, Streuung sqrt(20/9), t(0,975; 9) aus der Tabelle, nicht aus scipy
+    _write_all(runs, lambda spec: {"ret": 8.0 + (spec.seed % 5 + 1 if spec.system == "chrl" else 0)})
     process, out = _run(tmp_path, runs)
     assert process.returncode == 0, process.stdout + process.stderr
     line = next(line for line in process.stdout.splitlines() if line.strip().startswith("ret:"))
-    d_z = 3.0 / math.sqrt(2.5)
-    assert f"g = {0.8 * d_z:.2f}" in line and "g = n/a" not in line
-    assert f"t [{3.0 - HALF_1_TO_5:+.2f}, {3.0 + HALF_1_TO_5:+.2f}]" in line and "Effekt: ja" in line
+    sd = math.sqrt(20 / 9)
+    half = 2.2621571627409915 * sd / math.sqrt(10)
+    d_z = 3.0 / sd
+    assert f"g = {(1 - 3 / (4 * 9 - 1)) * d_z:.2f}" in line and "g = n/a" not in line
+    assert f"t [{3.0 - half:+.2f}, {3.0 + half:+.2f}]" in line and "Effekt: ja" in line
     paired = pd.read_csv(out / "sweep_paired.csv")
     rq1 = paired[(paired["budget"] == 25.0) & (paired["episode_len"] == 1000) & (paired["metric"] == "ret")].iloc[0]
-    assert bool(rq1["effect"]) is True and rq1["direction"] == 1 and rq1["ci_t_low"] == pytest.approx(3.0 - HALF_1_TO_5)
+    assert bool(rq1["effect"]) is True and rq1["direction"] == 1 and rq1["ci_t_low"] == pytest.approx(3.0 - half)
 
 
 def test_missing_runs_give_exit_code_one_unless_allowed_and_nan_is_an_empty_field(tmp_path):
@@ -721,7 +725,7 @@ def test_a_stale_run_is_counted_and_listed_with_exit_code_one(tmp_path):
     process, out = _run(tmp_path, runs)
     assert process.returncode == 1, process.stdout + process.stderr
     assert "stale 1" in process.stdout and f"{spec.run_id}: stale" in process.stdout
-    assert pd.read_csv(out / "sweep_runs.csv")["status"].value_counts().to_dict() == {"ok": 49, "stale": 1}
+    assert pd.read_csv(out / "sweep_runs.csv")["status"].value_counts().to_dict() == {"ok": N_RUNS - 1, "stale": 1}
 
 
 def test_old_output_files_are_removed_before_a_new_evaluation(tmp_path):
