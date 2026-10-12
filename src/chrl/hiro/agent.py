@@ -38,12 +38,16 @@ class HiroAgent:
         """Beobachtung des High-Levels. Bei `use_budget` steht `b_t / B` als letzter Eintrag dahinter.
 
         Die Skalierung durch `B` ist Eingabeaufbereitung (Zellen mit verschiedenem Budget bleiben vergleichbar), keine
-        zusätzliche Information. `b_t` kann negativ werden und wird nicht abgeschnitten.
+        zusätzliche Information. `b_t` kann negativ werden und wird nur abgeschnitten, wenn `budget_floor` gesetzt ist
+        (dann steht höchstens `budget_floor` als Eingabe nach unten; Umgebung und Auswertung behalten das echte Restbudget).
         """
         if budget <= 0:
             raise ValueError(f"Das Budget muss positiv sein, ist {budget!r}")
         require_finite("High-Level-Beobachtung", observation=obs, remaining=remaining)
-        return high_level_obs(obs, remaining / budget, self.use_budget)
+        fraction = remaining / budget
+        if self.hiro_cfg.budget_floor is not None:
+            fraction = max(fraction, self.hiro_cfg.budget_floor)
+        return high_level_obs(obs, fraction, self.use_budget)
 
     def propose_goal(self, high_obs: np.ndarray, deterministic: bool = False) -> tuple[np.ndarray, np.ndarray]:
         """High-Level-Aktion in (-1, 1)^2 (so landet sie im Puffer) und das daraus skalierte Subziel."""

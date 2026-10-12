@@ -1,3 +1,4 @@
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -5,8 +6,9 @@ import pytest
 import torch
 
 from chrl.agents.config import load_agent_config
+from chrl.config import config_hash
 from chrl.hiro.agent import HiroAgent
-from chrl.hiro.config import load_hiro_config
+from chrl.hiro.config import HiroConfig, load_hiro_config
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 CFG = load_agent_config(CONFIGS / "agent_sac_lag.yaml", {"hidden_sizes": [8, 8]})
@@ -54,6 +56,47 @@ def test_budget_is_scaled_by_B_and_stays_finite_when_overspent():
     assert agent.high_obs(obs, 15.0, 25.0)[-1] == pytest.approx(0.6)
     assert agent.high_obs(obs, -10.0, 25.0)[-1] == pytest.approx(-0.4)
     assert np.array_equal(agent.high_obs(obs, 5.0, 10.0)[:-1], obs)  # Beobachtung bleibt unverändert
+
+
+def _floored(floor):
+    return HiroAgent(CFG, dataclasses.replace(HIRO, budget_floor=floor), OBS_DIM, use_budget=True, seed=3)
+
+
+def test_the_budget_floor_is_off_by_default_and_old_configs_without_the_key_still_load():
+    assert HIRO.budget_floor is None
+    assert all(load_hiro_config(CONFIGS / name).budget_floor is None for name in ("hiro_k10.yaml", "hiro_k25.yaml"))
+    old = {"k": 10, "goal_scale": 2.0, "relabel_candidates": 6, "relabel_std": 0.5}  # hiro_config.json eines älteren Laufs
+    assert HiroConfig(**old).budget_floor is None
+
+
+def test_the_budget_floor_limits_only_the_network_input_from_below():
+    obs = np.zeros(OBS_DIM)
+    agent = _floored(-1.0)
+    assert agent.high_obs(obs, -10.0, 25.0)[-1] == pytest.approx(-0.4)  # über der Grenze: unverändert
+    assert agent.high_obs(obs, -25.0, 25.0)[-1] == pytest.approx(-1.0)  # genau auf der Grenze
+    assert agent.high_obs(obs, -600.0, 10.0)[-1] == pytest.approx(-1.0)  # weit darunter: abgeschnitten
+    assert agent.high_obs(obs, 15.0, 25.0)[-1] == pytest.approx(0.6)
+    assert np.array_equal(agent.high_obs(obs, -600.0, 10.0)[:-1], obs)
+    assert _floored(None).high_obs(obs, -600.0, 10.0)[-1] == pytest.approx(-60.0)  # ohne Grenze wie bisher
+    baseline = HiroAgent(CFG, dataclasses.replace(HIRO, budget_floor=-1.0), OBS_DIM, use_budget=False, seed=3)
+    assert baseline.high_obs(obs, -600.0, 10.0).shape == (OBS_DIM,)  # die Baseline sieht b_t nie
+
+
+@pytest.mark.parametrize("floor", [-1.0, 0.0, -0.5])
+def test_valid_budget_floors_load_from_an_override(floor):
+    assert load_hiro_config(CONFIGS / "hiro.yaml", {"budget_floor": floor}).budget_floor == floor
+
+
+@pytest.mark.parametrize("floor", [0.5, 1.0, float("nan"), float("-inf"), "abc"])
+def test_invalid_budget_floors_are_rejected(floor):
+    with pytest.raises(ValueError, match="budget_floor"):
+        load_hiro_config(CONFIGS / "hiro.yaml", {"budget_floor": floor})
+
+
+def test_the_budget_floor_changes_the_hierarchy_fingerprint():
+    plain = config_hash(dataclasses.asdict(HIRO))
+    assert config_hash(dataclasses.asdict(dataclasses.replace(HIRO, budget_floor=-1.0))) != plain
+    assert config_hash(dataclasses.asdict(dataclasses.replace(HIRO, budget_floor=-2.0))) != plain
 
 
 def test_invalid_budget_inputs_are_errors():
