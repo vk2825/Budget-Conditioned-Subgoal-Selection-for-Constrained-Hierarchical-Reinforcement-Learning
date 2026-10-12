@@ -1,0 +1,6 @@
+# Zehn weitere Läufe des eigenen flachen SAC-Lagrangian-Lerners (Seeds 10 bis 19) für die Äquivalenzprüfung auf 20 Seeds
+# (Regel: equivalence_rule.yaml). Ergänzt validation_flat.yaml (Seeds 0 bis 9); Hyperparameter und Schritte bleiben gleich.
+systems: [sac_flat]
+cells:
+  - {budget: 25, episode_len: 1000}
+seeds: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]

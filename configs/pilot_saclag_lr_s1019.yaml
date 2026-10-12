@@ -1,0 +1,6 @@
+# Zehn weitere OmniSafe-SACLag-Referenzläufe (Seeds 10 bis 19, lambda_lr 2e-6, 1 Mio Schritte) für die Äquivalenzprüfung auf
+# 20 Seeds (Regel: equivalence_rule.yaml). Ergänzt pilot_saclag_lr.yaml (Seeds 0 bis 4) und pilot_saclag_lr_s59.yaml (Seeds 5 bis 9).
+systems: [SACLag]
+cells:
+  - {budget: 25, episode_len: 1000}
+seeds: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]

@@ -1,0 +1,26 @@
+# Äquivalenzregel für die Validierung des eigenen flachen Lerners gegen OmniSafe SACLag (Gate G2, Erweiterung auf 20 Seeds).
+# Vor den neuen Läufen festgelegt und committet. Die ersten 10 eigenen und 10 Referenzläufe (Seeds 0 bis 9) liegen vor und sind
+# in die 20 Seeds eingerechnet; der Rand wurde nicht aus deren Ergebnis abgeleitet, sondern aus der Teststärke (siehe unten).
+#
+# Größe: Differenz der mittleren Endkosten (summary.json: final_cost, letztes Fünftel des Trainings), eigen minus Referenz.
+# Äquivalent, wenn das (1 - 2 alpha)-Intervall (Welch-Fehler) der Differenz ganz in (-margin, margin) liegt (TOST).
+# Unterschied, wenn mindestens einer der beiden Tests p < difference_alpha liefert:
+#   Welch-t auf die Endkosten, Fisher exakt auf die Zahl der Seeds mit Endkosten <= budget + cost_tolerance.
+# Urteile (aus äquivalent / verschieden):
+#   äquivalent + nicht verschieden  -> "äquivalent": Lerner gilt als gleichwertig innerhalb des Rands.
+#   äquivalent + verschieden        -> "verschieden, aber innerhalb des Rands": Abweichung klein, wird berichtet, keine Ursachensuche.
+#   nicht äquivalent + verschieden  -> "verschieden": Ursachensuche (Plan 2 Task 10, höchstens zwei Korrekturrunden).
+#   nicht äquivalent + nicht versch.-> "unentschieden": bleibt bei "validiert mit dokumentierter Abweichung" (Eintrag 39), der
+#                                      Rand wird ehrlich als nicht gezeigt berichtet.
+# Rand 8 Kosteneinheiten: gemessen (Simulation, Normalverteilung, sd 8,25, TOST alpha 0,05) hat der Test bei echter Gleichheit
+# 83 % Teststärke mit 20 Seeds je Gruppe (37 % mit 10); ein Rand von 5 hätte erst mit 60 Seeds je Gruppe 89 % (40 Seeds: 72 %).
+# 8 Kosteneinheiten sind etwa ein Drittel der mittleren Endkosten (22) und knapp ein Drittel der Kostengrenze (27,5).
+budget: 25.0
+cost_tolerance: 2.5          # Grenze 27,5, wie im Pilot (pilot_rule.yaml) und in validation_rule.yaml
+episode_len: 1000
+steps: 1000000
+own_seeds: 20                # Seeds 0 bis 19, je einmal (validation_flat Seeds 0 bis 9, validation_flat_s1019 Seeds 10 bis 19)
+ref_seeds: 20                # ebenso für OmniSafe SACLag (lambda_lr 2e-6)
+margin: 8.0
+alpha: 0.05                  # je einseitiger Test, entspricht dem 90-%-Intervall
+difference_alpha: 0.05
