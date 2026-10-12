@@ -4,6 +4,21 @@ import time
 from pathlib import Path
 
 
+def failed_is_terminal(run_dir: Path, status: dict, grace_s: float, now: float | None = None) -> bool:
+    """Ist ein Lauf im Zustand `failed` endgültig fehlgeschlagen?
+
+    Erst nach einer Karenzzeit: Nach einem Neustart des Rechners markiert der Launcher abgebrochene Läufe als `failed`
+    und startet sie danach wieder (`failed` gilt dort als offen). Bis `finished_at` (sonst die Änderungszeit der
+    `status.json`) länger als `grace_s` Sekunden zurückliegt, soll ein Beobachter weiter auf den Lauf warten."""
+    finished = status.get("finished_at")
+    if not isinstance(finished, (int, float)) or isinstance(finished, bool):
+        try:
+            finished = (Path(run_dir) / "status.json").stat().st_mtime
+        except OSError:
+            return False
+    return (time.time() if now is None else now) - finished > grace_s
+
+
 def summarize(runs_dir: Path, total: int, stale_after_s: float = 1800.0) -> dict:
     """Zählt Läufe nach Zustand. `eta_s` = mittlere Dauer fertiger Läufe x offene Läufe / laufende Läufe.
 

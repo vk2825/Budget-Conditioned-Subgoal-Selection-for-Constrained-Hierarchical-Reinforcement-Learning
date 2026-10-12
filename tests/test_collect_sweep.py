@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -34,10 +35,10 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _evaluated(runs_dir: Path, run_id: str, state: str = "done", evaluate: bool = True) -> Path:
+def _evaluated(runs_dir: Path, run_id: str, state: str = "done", evaluate: bool = True, finished_at: float = 2.0) -> Path:
     """Fertiger, bewerteter Lauf mit allen Dateien, die der Sammler kopiert (Status `state`)."""
     run = _write_run(runs_dir / run_id, use_budget=run_id.startswith("chrl"))
-    (run / "status.json").write_text(json.dumps({"state": state, "started_at": 1.0, "finished_at": 2.0, "exit_code": 0}),
+    (run / "status.json").write_text(json.dumps({"state": state, "started_at": 1.0, "finished_at": finished_at, "exit_code": 0}),
                                      encoding="utf-8")
     (run / "progress.csv").write_text("epoch,return\n1,0.5\n", encoding="utf-8")
     (run / "run_info.json").write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
@@ -225,6 +226,91 @@ def test_the_loop_gives_up_on_a_run_that_keeps_failing(tmp_path, script, monkeyp
     monkeypatch.setattr(script.time, "sleep", sleeps.append)
     assert _collect(script, tmp_path / "runs", tmp_path / "out", once=False, interval=1.0, max_attempts=3) == 1
     assert len(sleeps) == 2  # drei Durchgänge, dann aufgegeben
+
+
+GRACE = 10_800.0
+
+
+def test_a_recently_failed_run_keeps_the_loop_alive_and_is_copied_when_the_launcher_finishes_it(tmp_path, script, monkeypatch):
+    _evaluated(tmp_path / "runs", IDS[0])
+    last = _evaluated(tmp_path / "runs", IDS[1], state="failed", evaluate=False, finished_at=time.time() - 60)
+    assert _collect(script, tmp_path / "runs", tmp_path / "out", failed_grace=GRACE) == 1  # --once: unvollständig
+    sleeps = []
+
+    def launcher_restarts_and_finishes(seconds):
+        sleeps.append(seconds)
+        (last / "status.json").write_text(json.dumps({"state": "done", "finished_at": time.time()}), encoding="utf-8")
+        eval_run.evaluate_run_dir(last, N_EPISODES, SEED_BASE, env=FakeEnv(), hazards_fn=_hazards)
+
+    monkeypatch.setattr(script.time, "sleep", launcher_restarts_and_finishes)
+    assert _collect(script, tmp_path / "runs", tmp_path / "out", once=False, interval=1.0, failed_grace=GRACE) == 0
+    assert len(sleeps) == 1 and (tmp_path / "out" / IDS[1] / "eval_summary.json").exists()
+
+
+def test_a_failed_run_older_than_the_grace_period_is_terminal(tmp_path, script, monkeypatch):
+    _evaluated(tmp_path / "runs", IDS[0])
+    _evaluated(tmp_path / "runs", IDS[1], state="failed", evaluate=False, finished_at=time.time() - GRACE - 60)
+    sleeps = []
+    monkeypatch.setattr(script.time, "sleep", sleeps.append)
+    assert _collect(script, tmp_path / "runs", tmp_path / "out", once=False, interval=1.0, failed_grace=GRACE) == 1
+    assert sleeps == []
+
+
+def test_each_pass_names_the_runs_it_is_still_waiting_for(tmp_path, script, capsys):
+    _evaluated(tmp_path / "runs", IDS[0])
+    _evaluated(tmp_path / "runs", IDS[1], state="running", evaluate=False)
+    _collect(script, tmp_path / "runs", tmp_path / "out")
+    out = capsys.readouterr().out
+    assert "warte auf 1 Lauf" in out and IDS[1] in out and IDS[0] not in out.split("warte auf")[1]
+
+
+def test_the_waiting_list_is_cut_after_ten_ids(tmp_path, script, capsys):
+    matrix = {**MATRIX, "seeds": list(range(14))}
+    script.collect_sweep(expand_matrix(matrix), tmp_path / "runs", tmp_path / "out", n_episodes=N_EPISODES, seed_base=SEED_BASE,
+                         with_model=False, interval=0.0, once=True, max_attempts=3)
+    out = capsys.readouterr().out
+    assert "warte auf 28 Läufe" in out and "und 18 weitere" in out and out.count("hiro_baseline_B25_T10_s") == 10 and "chrl_B25" not in out  # genau die ersten zehn
+
+
+def test_a_missing_runs_directory_is_warned_about_on_stderr_and_waited_for(tmp_path, script, capsys):
+    assert _collect(script, tmp_path / "gibt-es-nicht", tmp_path / "out") == 1
+    assert "gibt-es-nicht" in capsys.readouterr().err
+
+
+def test_a_failing_cleanup_of_the_part_file_does_not_hide_the_original_error(tmp_path, script, monkeypatch, capsys):
+    _evaluated(tmp_path / "runs", IDS[0])
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name.endswith(".part"):
+            raise PermissionError("Aufräumen gesperrt")
+        return real_unlink(self, *args, **kwargs)
+
+    def broken_replace(source, target):
+        raise PermissionError("Ziel gesperrt")
+
+    monkeypatch.setattr(script.os, "replace", broken_replace)
+    monkeypatch.setattr(script.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert _collect(script, tmp_path / "runs", tmp_path / "out", max_attempts=1) == 1
+    err = capsys.readouterr().err
+    assert "Ziel gesperrt" in err and "Aufräumen gesperrt" not in err
+
+
+def test_defaults_and_the_failed_grace_option_reach_the_loop(monkeypatch, script):
+    seen = {}
+
+    def fake(*args, **kwargs):
+        seen["values"] = dict(zip(("runs", "runs_dir", "out_dir", "n_episodes", "seed_base", "with_model", "interval",
+                                   "once", "max_attempts", "failed_grace"), args)) | kwargs
+        return 0
+
+    monkeypatch.setattr(script, "collect_sweep", fake)
+    for extra, grace in (((), 10_800.0), (("--failed-grace", "5"), 5.0)):
+        monkeypatch.setattr(sys, "argv", ["collect_sweep.py", "--runs-dir", "x", "--out-dir", "y", "--once", *extra])
+        with pytest.raises(SystemExit):
+            script.main()
+        assert seen["values"]["failed_grace"] == grace
 
 
 def test_a_target_inside_the_runs_directory_is_refused(tmp_path, script):

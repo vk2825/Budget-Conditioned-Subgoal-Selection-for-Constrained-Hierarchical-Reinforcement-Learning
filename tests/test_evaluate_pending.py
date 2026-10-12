@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -33,16 +34,19 @@ def script():
     return _load_script()
 
 
-def _status(run_dir: Path, state: str) -> None:
+def _status(run_dir: Path, state: str, finished_at: float | None = 2.0) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "status.json").write_text(json.dumps({"state": state, "started_at": 1.0, "finished_at": 2.0, "exit_code": 0}),
-                                         encoding="utf-8")
+    content = {"state": state, "started_at": 1.0, "exit_code": 0}
+    if finished_at is not None:
+        content["finished_at"] = finished_at
+    (run_dir / "status.json").write_text(json.dumps(content), encoding="utf-8")
 
 
-def _trained(runs_dir: Path, run_id: str, state: str = "done") -> Path:
-    """Fertig trainierter Lauf mit echtem kleinem Modell, `summary.json` und Status, noch ohne Bewertung."""
+def _trained(runs_dir: Path, run_id: str, state: str = "done", finished_at: float | None = 2.0) -> Path:
+    """Fertig trainierter Lauf mit echtem kleinem Modell, `summary.json` und Status, noch ohne Bewertung.
+    `finished_at` 2.0 liegt weit in der Vergangenheit (ein fehlgeschlagener Lauf ist dann endgültig)."""
     run = _write_run(runs_dir / run_id, use_budget=run_id.startswith("chrl"))
-    _status(run, state)
+    _status(run, state, finished_at)
     return run
 
 
@@ -150,6 +154,69 @@ def test_exit_code_one_with_a_training_failed_run_and_the_loop_does_not_wait_for
     assert code == 1 and sleeps == [] and IDS[-1] not in recorder.calls  # alles andere ist fertig, kein Warten auf den Fehlschlag
 
 
+GRACE = 10_800.0
+
+
+def _loop(script, runs_dir, monkeypatch, sleep, **kwargs):
+    monkeypatch.setattr(script, "evaluate_run_dir", Recorder(real=True))
+    monkeypatch.setattr(script.time, "sleep", sleep)
+    options = {"n_episodes": N_EPISODES, "seed_base": SEED_BASE, "interval": 1.0, "once": False, "max_attempts": 2}
+    return script.evaluate_pending(expand_matrix(MATRIX), runs_dir, **{**options, **kwargs})
+
+
+def test_a_recently_failed_run_keeps_the_loop_alive_until_the_grace_period_is_over(tmp_path, script, monkeypatch, capsys):
+    for run_id in IDS[:-1]:
+        _trained(tmp_path, run_id)
+    _trained(tmp_path, IDS[-1], "failed", finished_at=time.time() - 60)  # der Launcher darf ihn noch neu starten
+    assert _go(script, tmp_path, Recorder(real=True), monkeypatch, failed_grace=GRACE) == 1  # --once
+    out = capsys.readouterr().out
+    assert f"bewertet {len(IDS) - 1} von {len(IDS)}, warten 1" in out and "Training fehlgeschlagen 0" in out
+
+
+def test_a_failed_run_older_than_the_grace_period_is_terminal(tmp_path, script, monkeypatch):
+    for run_id in IDS[:-1]:
+        _trained(tmp_path, run_id)
+    _trained(tmp_path, IDS[-1], "failed", finished_at=time.time() - GRACE - 60)
+    sleeps = []
+    assert _loop(script, tmp_path, monkeypatch, sleeps.append, failed_grace=GRACE) == 1
+    assert sleeps == []  # nichts mehr, worauf zu warten wäre
+
+
+def test_a_failed_run_without_finished_at_ages_by_the_mtime_of_its_status_file(tmp_path, script, monkeypatch):
+    run = _trained(tmp_path, IDS[0], "failed", finished_at=None)
+    for run_id in IDS[1:]:
+        _trained(tmp_path, run_id)
+    sleeps = []
+    sleep_once = lambda seconds: (sleeps.append(seconds), os.utime(run / "status.json", (1.0, 1.0)))  # jetzt uralt
+    assert _loop(script, tmp_path, monkeypatch, sleep_once, failed_grace=GRACE) == 1
+    assert sleeps == [1.0]  # erst jung (ein Durchgang wartet), dann endgültig
+
+
+def test_a_failed_run_that_the_launcher_restarts_is_evaluated_afterwards(tmp_path, script, monkeypatch):
+    for run_id in IDS[:-1]:
+        _trained(tmp_path, run_id)
+    last = _trained(tmp_path, IDS[-1], "failed", finished_at=time.time() - 60)
+    sleeps = []
+
+    def launcher_finishes_the_run(seconds):  # failed -> running -> done während des Wartens
+        sleeps.append(seconds)
+        _status(last, "running" if len(sleeps) == 1 else "done", None)
+
+    assert _loop(script, tmp_path, monkeypatch, launcher_finishes_the_run, failed_grace=GRACE) == 0
+    assert len(sleeps) == 2 and find_stored_evaluation(last, N_EPISODES, SEED_BASE) is not None
+
+
+def test_done_without_summary_is_final_reported_once_and_counted_as_abandoned(tmp_path, script, monkeypatch, capsys):
+    broken = _trained(tmp_path, IDS[0])
+    (broken / "summary.json").unlink()
+    for run_id in IDS[1:]:
+        _trained(tmp_path, run_id)
+    sleeps = []
+    assert _loop(script, tmp_path, monkeypatch, sleeps.append) == 1
+    out = capsys.readouterr().out
+    assert sleeps == [] and out.count(f"aufgegeben {IDS[0]}") == 1 and "summary.json" in out
+
+
 def test_once_stops_after_one_pass_with_open_runs(tmp_path, script, monkeypatch):
     _trained(tmp_path, IDS[0])
     _trained(tmp_path, IDS[1], "running")
@@ -230,6 +297,38 @@ def test_cli_aborts_with_two_on_unreadable_arguments_or_matrix(tmp_path):
                              "--once"], capture_output=True, text=True, encoding="utf-8")
     assert broken.returncode == 2 and "Traceback" in broken.stderr
     assert _cli(tmp_path, matrix={"systems": ["a"], "cells": [], "seeds": [0], "order": "quer"}).returncode == 2
+
+
+def _main_with(script, monkeypatch, *argv, evaluate=None):
+    seen = {}
+
+    def fake(runs, runs_dir, *args, **kwargs):
+        seen.update(args=args, kwargs=kwargs)
+        if evaluate is not None:
+            raise evaluate
+        return 0
+
+    monkeypatch.setattr(script, "evaluate_pending", fake)
+    monkeypatch.setattr(sys, "argv", ["evaluate_pending.py", "--runs-dir", "x", "--once", *argv])
+    with pytest.raises(SystemExit) as stop:
+        script.main()
+    return stop.value.code, seen
+
+
+def test_defaults_are_six_attempts_and_a_three_hour_grace_period(monkeypatch, script):
+    code, seen = _main_with(script, monkeypatch)
+    values = {**dict(zip(("n_episodes", "seed_base", "interval", "once", "max_attempts", "failed_grace"), seen["args"])),
+              **seen["kwargs"]}
+    assert code == 0 and values["max_attempts"] == 6 and values["failed_grace"] == 10_800.0
+    _, seen = _main_with(script, monkeypatch, "--failed-grace", "5", "--max-attempts", "3")
+    values = {**dict(zip(("n_episodes", "seed_base", "interval", "once", "max_attempts", "failed_grace"), seen["args"])),
+              **seen["kwargs"]}
+    assert values["max_attempts"] == 3 and values["failed_grace"] == 5.0
+
+
+def test_an_uncaught_exception_in_the_loop_ends_with_two_and_a_traceback(monkeypatch, script, capsys):
+    code, _ = _main_with(script, monkeypatch, evaluate=OSError("stdout weg"))
+    assert code == 2 and "stdout weg" in capsys.readouterr().err
 
 
 def test_cli_runs_torch_with_one_thread(monkeypatch, script):

@@ -50,7 +50,8 @@ def test_seed_major_runs_seeds_then_cells_then_systems():
 
 
 def test_both_orders_contain_the_same_runs():
-    assert sorted(r.run_id for r in expand_matrix(_small(order="seed_major"))) ==         sorted(r.run_id for r in expand_matrix(_small()))
+    seed_major = sorted(r.run_id for r in expand_matrix(_small(order="seed_major")))
+    assert seed_major == sorted(r.run_id for r in expand_matrix(_small()))
 
 
 def test_unknown_order_is_rejected_with_a_clear_message():
