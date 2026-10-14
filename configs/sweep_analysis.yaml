@@ -13,12 +13,12 @@ effect_interval: t
 # Eine Bewertung zählt nur, wenn sie zu diesen Angaben passt (sonst Status mismatch):
 n_episodes: 100
 seed_base: 1000000
-steps: null                   # Trainingsschritte (genau); wird mit der Schrittzahl des Sweeps festgelegt, bis dahin keine Prüfung
+steps: 2500000               # Trainingsschritte (genau), festgelegt 2026-10-14 (Protokoll Eintrag 47)
 eval_version: 1               # Version der Bewertung (chrl.eval.run.EVAL_VERSION)
-# null = kein fester Wert, verlangt ist nur, dass alle Läufe denselben Wert haben; festgelegt in Plan 3 Task 6 vor dem Sweep
-k: null
-goal_scale: null
-env_id: null
+# Festgelegt vor dem Sweep (Protokoll Eintrag 46: k-Vergleich nach der vorab bestätigten Regel; goal_scale = 0,03 mal k)
+k: 25
+goal_scale: 0.75
+env_id: SafetyPointGoal1-v0
 
 # Zellen der Fragestellungen (alle müssen in configs/sweep.yaml stehen und zusammen die ganze Matrix abdecken):
 rq1_cell: {budget: 25, episode_len: 1000}

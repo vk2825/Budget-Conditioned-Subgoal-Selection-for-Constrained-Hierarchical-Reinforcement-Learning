@@ -13,12 +13,12 @@ def _load(name):
     return yaml.safe_load((CONFIGS / name).read_text(encoding="utf-8"))
 
 
-def test_sweep_has_100_unique_runs_of_ten_seeds():
+def test_sweep_has_200_unique_runs_of_twenty_seeds():
     cfg = _load("sweep.yaml")
     runs = expand_matrix(cfg)
-    assert len(runs) == 100
-    assert len({r.run_id for r in runs}) == 100
-    assert cfg["seeds"] == list(range(10)) and {r.seed for r in runs} == set(range(10))
+    assert len(runs) == 200
+    assert len({r.run_id for r in runs}) == 200
+    assert cfg["seeds"] == list(range(20)) and {r.seed for r in runs} == set(range(20))
 
 
 def test_sweep_is_seed_major_the_first_ten_runs_are_all_systems_and_cells_of_seed_zero():

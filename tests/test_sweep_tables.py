@@ -16,10 +16,15 @@ from chrl.launch.matrix import expand_matrix
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "summarize_sweep.py"
-MATRIX = yaml.safe_load((REPO / "configs" / "sweep.yaml").read_text(encoding="utf-8"))
-RULE = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))
+COMMITTED_MATRIX = yaml.safe_load((REPO / "configs" / "sweep.yaml").read_text(encoding="utf-8"))
+# Die Tests legen für jeden Lauf Dateien an; mit allen 20 Seeds (200 Läufe) dauern sie Stunden. Zellen und Systeme sind die des Sweeps,
+# Seeds 0 bis 9 genügen für die Logik (die vollständige Matrix prüft tests/test_matrix.py).
+MATRIX = {**COMMITTED_MATRIX, "seeds": COMMITTED_MATRIX["seeds"][:10]}
+COMMITTED_RULE = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))
+RULE = {**COMMITTED_RULE, "steps": None}  # die synthetischen Testläufe haben 1000 Schritte, die Regel nennt die des Sweeps
 CELL = (25.0, 1000)
-N_RUNS = len(expand_matrix(MATRIX))  # 2 Systeme x 5 Zellen x 10 Seeds
+SWEEP_STEPS = COMMITTED_RULE["steps"]  # Schrittzahl der synthetischen Läufe = die der festgelegten Regel
+N_RUNS = len(expand_matrix(MATRIX))  # 2 Systeme x 5 Zellen x 10 Seeds (Testmatrix)
 
 
 # ---------- Hilfen ----------
@@ -37,7 +42,7 @@ def _sha(data: bytes) -> str:
 
 def _summary(system="hiro_baseline", budget=25.0, episode_len=1000, ret=5.0, cost=20.0, sat=0.5, **over):
     return {"mean_return": ret, "mean_cost": cost, "satisfaction_rate": sat, "n_episodes": 100, "seed_base": 1_000_000,
-            "k": 25, "goal_scale": 0.75, "use_budget": system == "chrl", "model_total_steps": 1000, "model_sha256": "ab",
+            "k": 25, "goal_scale": 0.75, "use_budget": system == "chrl", "model_total_steps": SWEEP_STEPS, "model_sha256": "ab",
             "episode_len": episode_len, "budget": budget, "env_id": "SafetyPointGoal1-v0", "eval_version": 1,
             "config_hash": "c0ffee", "hiro_config_hash": "beef01", "git_commit": "0123abc", "git_dirty": False,
             "algo": system, "episodes_rows": 2, "decisions_rows": 3, "episodes_sha256": "", "decisions_sha256": "", **over}
@@ -107,10 +112,10 @@ def _only(table, **conditions):
 # ---------- Regeldatei ----------
 
 def test_committed_rule_has_the_registered_values():
-    assert RULE == {
+    assert COMMITTED_RULE == {
         "metrics": ["ret", "cost", "satisfaction_rate"], "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0,
-        "min_seeds": 5, "effect_interval": "t", "n_episodes": 100, "seed_base": 1_000_000, "steps": None,
-        "eval_version": 1, "k": None, "goal_scale": None, "env_id": None,
+        "min_seeds": 5, "effect_interval": "t", "n_episodes": 100, "seed_base": 1_000_000, "steps": 2_500_000,
+        "eval_version": 1, "k": 25, "goal_scale": 0.75, "env_id": "SafetyPointGoal1-v0",
         "rq1_cell": {"budget": 25, "episode_len": 1000},
         "rq2_budget_cells": [{"budget": 10, "episode_len": 1000}, {"budget": 25, "episode_len": 1000},
                              {"budget": 50, "episode_len": 1000}],
@@ -376,7 +381,7 @@ def test_goal_scale_of_the_rule_allows_rounding_noise(tmp_path):
 def test_one_run_with_another_setting_makes_every_ok_run_a_mismatch(tmp_path, key, other):
     odd = expand_matrix(MATRIX)[17]
     _write_all(tmp_path, lambda spec: {key: other} if spec == odd else {})
-    df = load_sweep(tmp_path, MATRIX, RULE)  # Regel: k, goal_scale, env_id, steps null, nur Einheitlichkeit
+    df = load_sweep(tmp_path, MATRIX, {**RULE, "k": None, "goal_scale": None, "env_id": None})  # nur Einheitlichkeit
     assert (df["status"] == "mismatch").all()
     assert df["reason"].str.contains(key).all() and df["reason"].str.contains(str(other)).all()
     assert df[["ret", "cost", "satisfaction_rate"]].isna().all().all()
@@ -649,8 +654,10 @@ def _run(tmp_path, runs_dir, *extra, rule=None, matrix=None):
     command = [sys.executable, str(SCRIPT), "--runs-dir", str(runs_dir), "--out-dir", str(out), *extra]
     if rule is not None:
         command += ["--rule", str(rule)]
-    if matrix is not None:
-        command += ["--matrix", str(matrix)]
+    if matrix is None:  # Standard: die Testmatrix (10 Seeds), nicht die festgelegte Sweep-Matrix mit 20 Seeds
+        matrix = tmp_path / "test_matrix.yaml"
+        matrix.write_text(yaml.safe_dump(MATRIX), encoding="utf-8")
+    command += ["--matrix", str(matrix)]
     process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                              env={**os.environ, "PYTHONUTF8": "1"})
     return process, out
@@ -673,7 +680,7 @@ def test_a_complete_sweep_exits_zero_and_writes_the_three_tables(tmp_path):
 
 def test_the_summary_prints_the_t_interval_hedges_g_and_the_effect_of_the_rq1_cell(tmp_path):
     runs = tmp_path / "runs"
-    # Differenzen 1..5, zweimal (10 Seeds): Mittel 3, Streuung sqrt(20/9), t(0,975; 9) aus der Tabelle, nicht aus scipy
+    # Differenzen 1..5, zweimal (10 Seeds der Testmatrix): Mittel 3, Streuung sqrt(20/9), t(0,975; 9) aus der Tabelle, nicht aus scipy
     _write_all(runs, lambda spec: {"ret": 8.0 + (spec.seed % 5 + 1 if spec.system == "chrl" else 0)})
     process, out = _run(tmp_path, runs)
     assert process.returncode == 0, process.stdout + process.stderr

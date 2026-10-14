@@ -19,6 +19,7 @@ from chrl.analysis.curves import cell_bands, curve_band, load_group_curves, plot
 from chrl.launch.matrix import expand_matrix  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
+SWEEP_STEPS = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))["steps"]
 SCRIPT = REPO / "scripts" / "plot_curves.py"
 EPOCHS = 12
 STEPS = (np.arange(EPOCHS) + 1) * 20_000
@@ -56,14 +57,14 @@ def _write_evaluation(runs_dir: Path, run_id: str):
     for prefix, data in tables.items():
         (run / f"eval_{prefix}.csv").write_bytes(data)
     content = {"mean_return": 1.0, "mean_cost": 2.0, "satisfaction_rate": 0.5, "n_episodes": 100, "seed_base": 1_000_000,
-               "k": 25, "goal_scale": 0.75, "use_budget": spec.system == "chrl", "model_total_steps": int(STEPS[-1]),
+               "k": 25, "goal_scale": 0.75, "use_budget": spec.system == "chrl", "model_total_steps": SWEEP_STEPS,
                "model_sha256": hashlib.sha256(model).hexdigest(), "episode_len": spec.episode_len, "budget": spec.budget,
                "env_id": "SafetyPointGoal1-v0", "eval_version": 1, "config_hash": "c0ffee", "hiro_config_hash": "beef01",
                "git_commit": "0123abc", "git_dirty": False, "algo": spec.system, "episodes_rows": 1, "decisions_rows": 2,
                "episodes_sha256": hashlib.sha256(tables["episodes"]).hexdigest(),
                "decisions_sha256": hashlib.sha256(tables["decisions"]).hexdigest()}
     (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
-    (run / "summary.json").write_text(json.dumps({"total_steps": int(STEPS[-1])}), encoding="utf-8")
+    (run / "summary.json").write_text(json.dumps({"total_steps": SWEEP_STEPS}), encoding="utf-8")
 
 
 def _write_cell(runs_dir: Path, budget=25, episode_len=1000, skip=(), systems=("hiro_baseline", "chrl"), seeds=(0, 1, 2),

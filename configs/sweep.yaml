@@ -5,7 +5,8 @@ cells:
   - {budget: 50, episode_len: 1000}
   - {budget: 25, episode_len: 500}
   - {budget: 25, episode_len: 2000}
-seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-# Mit `seed_major` startet der Launcher zuerst alle Zellen beider Systeme für Seed 0, dann Seed 1 usw.: Die Seeds 0 bis 4
-# sind für beide Systeme als Erstes fertig (allein auswertbar, `min_seeds: 5`), die Seeds 5 bis 9 folgen.
+seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+# Mit `seed_major` startet der Launcher zuerst alle Zellen beider Systeme für Seed 0, dann Seed 1 usw.: Ein Seed (10 Läufe)
+# ist eine Welle von etwa 25 Stunden bei 2,5 Mio Schritten. Seeds 0 bis 4 sind als Erstes fertig (allein auswertbar,
+# `min_seeds: 5`), Seeds 5 bis 9 und 10 bis 19 folgen; bis zum Ende der Rechenzeit zählen die vollständigen Seeds.
 order: seed_major

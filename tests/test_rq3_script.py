@@ -15,6 +15,7 @@ import yaml
 from chrl.launch.matrix import expand_matrix
 
 REPO = Path(__file__).resolve().parents[1]
+SWEEP_STEPS = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))["steps"]
 SCRIPT = REPO / "scripts" / "analyze_rq3.py"
 RULE = yaml.safe_load((REPO / "configs" / "rq3_rule.yaml").read_text(encoding="utf-8"))
 CELL = "B25_T1000"
@@ -54,7 +55,7 @@ def decisions_table(system, seed, drains=DRAINS, n_decisions=N_DECISIONS, budget
 
 def summary(spec, goal_scale=GOAL_SCALE, **over):
     return {"mean_return": 5.0, "mean_cost": 20.0, "satisfaction_rate": 0.5, "n_episodes": 100, "seed_base": 1_000_000,
-            "k": 25, "goal_scale": goal_scale, "use_budget": spec.system == "chrl", "model_total_steps": 1000,
+            "k": 25, "goal_scale": goal_scale, "use_budget": spec.system == "chrl", "model_total_steps": SWEEP_STEPS,
             "model_sha256": "ab", "episode_len": spec.episode_len, "budget": spec.budget, "env_id": "SafetyPointGoal1-v0",
             "eval_version": 1, "config_hash": "c0ffee", "hiro_config_hash": "beef01", "git_commit": "0123abc",
             "git_dirty": False, "algo": spec.system, **over}
@@ -325,7 +326,11 @@ def test_an_inconsistent_goal_scale_in_a_cell_aborts_and_removes_old_outputs(tmp
     assert run_script(tmp_path, tmp_path / "runs", out).returncode == 0
     (out / "other.txt").write_text("bleibt", encoding="utf-8")
     write_sweep(tmp_path / "runs", summary_over=lambda spec: {"goal_scale": 0.5} if spec.run_id == f"chrl_{CELL}_s2" else {})
-    process = run_script(tmp_path, tmp_path / "runs", out)
+    # Regel ohne festen goal_scale, sonst wäre nur dieser eine Lauf ein mismatch (festgelegter Wert 0,75) und die übrigen blieben ok
+    uniform = tmp_path / "sweep_uniform.yaml"
+    sweep_rule = yaml.safe_load((REPO / "configs" / "sweep_analysis.yaml").read_text(encoding="utf-8"))
+    uniform.write_text(yaml.safe_dump({**sweep_rule, "goal_scale": None}), encoding="utf-8")
+    process = run_script(tmp_path, tmp_path / "runs", out, "--sweep-rule", str(uniform))
     # load_sweep macht alle Läufe zu mismatch (goal_scale nicht einheitlich), kein gültiger Lauf bleibt: Abbruch
     assert process.returncode == 2
     assert "Traceback" in process.stderr and "goal_scale nicht einheitlich" in process.stdout
