@@ -1,4 +1,4 @@
-# Vorab festgelegte Auswertungsregel für den Sweep (2 Systeme x 5 Zellen, Matrix mit 10 Seeds; `min_seeds: 5` erlaubt, schon die ersten fünf auszuwerten), RQ1 und RQ2.
+# Vorab festgelegte Auswertungsregel für den Sweep (2 Systeme x 5 Zellen, Matrix mit 20 Seeds; `min_seeds: 5` erlaubt, schon die ersten fünf auszuwerten, das Urteil gilt aber erst mit allen), RQ1 und RQ2.
 # Wird vor dem Sweep committet. Ausgewertet nur aus den eval_summary.json der Läufe (scripts/summarize_sweep.py).
 metrics: [ret, cost, satisfaction_rate]   # ret = mean_return, cost = mean_cost der deterministischen Bewertung
 alpha: 0.05                   # Bootstrap-Intervall 95 %
