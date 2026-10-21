@@ -45,10 +45,10 @@ def test_committed_rule_has_the_registered_values():
                          "nonnegative": {"min_b_frac": 0.0, "max_b_frac": None},
                          "informative": {"min_b_frac": None, "max_b_frac": 1.0}},
         "min_informative": 30, "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0, "min_seeds": 5,
-        "effect_interval": "t", "expected_direction_of_difference": "negative", "hypothesis_confirmed": False,
-        "primary_metric": "clear_goal", "primary_range": "all", "main_cell": {"budget": 25, "episode_len": 1000},
+        "effect_interval": "t", "expected_direction_of_difference": "negative", "hypothesis_confirmed": True,
+        "primary_metric": "clear_delta", "primary_range": "all", "main_cell": {"budget": 25, "episode_len": 1000},
     }
-    assert RULE["hypothesis_confirmed"] is False  # bleibt false, bis die Erwartung bestätigt ist
+    assert RULE["hypothesis_confirmed"] is True  # Vanessa hat die Erwartung am 2026-10-21 vor Sicht der Ergebnisse bestätigt
     assert RULE["primary_metric"] in RULE["metrics"] and RULE["primary_range"] in RULE["trend_ranges"]
 
 

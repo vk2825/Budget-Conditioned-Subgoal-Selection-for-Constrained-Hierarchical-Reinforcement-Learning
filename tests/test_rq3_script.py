@@ -153,7 +153,7 @@ def test_trends_table_has_one_row_per_run_metric_and_range(ok_run):
     assert len(trends) == 10 * 2 * 3
     assert set(zip(trends["metric"], trends["range"])) == {(m, r) for m in ("clear_goal", "clear_delta")
                                                           for r in ("all", "nonnegative", "informative")}
-    primary = trends[(trends["metric"] == "clear_goal") & (trends["range"] == "all")].set_index("run_id")
+    primary = trends[(trends["metric"] == "clear_delta") & (trends["range"] == "all")].set_index("run_id")
     assert (primary.loc[[f"chrl_{CELL}_s{s}" for s in SEEDS], "trend"].astype(float) < -0.99).all()
     assert (primary.loc[[f"hiro_baseline_{CELL}_s{s}" for s in SEEDS], "trend"].astype(float) > 0.99).all()
     assert (primary["nan_reason"] == "").all() and (primary["n_strata_used"] == 39).all()
@@ -169,17 +169,17 @@ def test_the_comparison_has_the_documented_layout_and_signs(ok_run):
     cell = result["comparison"]["clear_goal"]["all"][CELL]
     assert cell["n_pairs"] == 5 and cell["incomplete"] is False and cell["effect"] is True
     assert cell["chrl_mean"] < -0.99 and cell["baseline_mean"] > 0.99 and cell["mean_diff"] == pytest.approx(-2.0, abs=0.02)
-    assert cell["ci_high"] < 0 and cell["meets_expected_direction"] is True and cell["hypothesis_confirmed"] is False
-    assert result["hypothesis_confirmed"] is False and result["incomplete_runs"] == []
-    assert result["rule"]["primary_metric"] == "clear_goal" and result["rule"]["edges"][0] == "-inf"
+    assert cell["ci_high"] < 0 and cell["meets_expected_direction"] is True and cell["hypothesis_confirmed"] is True
+    assert result["hypothesis_confirmed"] is True and result["incomplete_runs"] == []
+    assert result["rule"]["primary_metric"] == "clear_delta" and result["rule"]["edges"][0] == "-inf"
 
 
 def test_the_primary_block_is_the_rule_cell_metric_and_range(ok_run):
     _, out = ok_run
     result = json.loads((out / "rq3_comparison.json").read_text(encoding="utf-8"))
     primary = result["primary"]
-    assert (primary["metric"], primary["range"], primary["cell"]) == ("clear_goal", "all", CELL)
-    assert primary["result"] == result["comparison"]["clear_goal"]["all"][CELL]
+    assert (primary["metric"], primary["range"], primary["cell"]) == ("clear_delta", "all", CELL)
+    assert primary["result"] == result["comparison"]["clear_delta"]["all"][CELL]
     assert primary["verdict"] == primary["result"]["verdict"] == "Effekt in erwarteter Richtung"
     assert primary["effect_interval"] == "t"
 
@@ -197,14 +197,14 @@ def test_stdout_shows_the_verdict_and_both_intervals_next_to_the_primary_result(
 
 def test_the_primary_block_follows_another_primary_choice_of_the_rule(tmp_path):
     write_sweep(tmp_path / "runs")
-    rule = write_rule(tmp_path / "other.yaml", primary_metric="clear_delta", primary_range="informative")
+    rule = write_rule(tmp_path / "other.yaml", primary_metric="clear_goal", primary_range="informative")
     process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out", rule=rule)
     assert process.returncode == 0, process.stderr
     result = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))
-    assert (result["primary"]["metric"], result["primary"]["range"]) == ("clear_delta", "informative")
-    assert result["primary"]["result"] == result["comparison"]["clear_delta"]["informative"][CELL]
-    assert result["share_at_one_basis"] == {"metric": "clear_delta", "range": "informative"}
-    assert "clear_delta" in process.stdout and "informative" in process.stdout
+    assert (result["primary"]["metric"], result["primary"]["range"]) == ("clear_goal", "informative")
+    assert result["primary"]["result"] == result["comparison"]["clear_goal"]["informative"][CELL]
+    assert result["share_at_one_basis"] == {"metric": "clear_goal", "range": "informative"}
+    assert "clear_goal" in process.stdout and "informative" in process.stdout
 
 
 def test_share_at_one_is_the_share_of_decisions_without_cost_in_the_primary_range(ok_run):
@@ -231,29 +231,30 @@ def test_the_density_table_counts_every_decision_once_at_the_expected_cells(ok_r
 
 # ---------- Hinweis zur Erwartung ----------
 
-def test_the_not_confirmed_sentence_is_in_the_warnings_and_on_stdout_while_the_rule_says_false(ok_run):
-    process, out = ok_run
-    result = json.loads((out / "rq3_comparison.json").read_text(encoding="utf-8"))
+def test_the_not_confirmed_sentence_is_in_the_warnings_and_on_stdout_while_the_rule_says_false(tmp_path):
+    write_sweep(tmp_path / "runs")
+    rule = write_rule(tmp_path / "unconfirmed.yaml", hypothesis_confirmed=False)
+    process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out", rule=rule)
+    assert process.returncode == 0, process.stderr
+    result = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))
     sentences = [w for w in result["warnings"] if NOT_CONFIRMED in w]
+    assert result["hypothesis_confirmed"] is False
     assert len(sentences) == 1 and "meets_expected_direction" in sentences[0] and "keine Bestätigung" in sentences[0]
     assert sentences[0] in process.stdout
 
 
-def test_the_sentence_disappears_when_the_rule_says_confirmed(tmp_path):
-    write_sweep(tmp_path / "runs")
-    rule = write_rule(tmp_path / "confirmed.yaml", hypothesis_confirmed=True)
-    process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out", rule=rule)
-    assert process.returncode == 0, process.stderr
-    result = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))
+def test_the_sentence_is_absent_with_the_committed_rule_which_says_confirmed(ok_run):
+    process, out = ok_run
+    result = json.loads((out / "rq3_comparison.json").read_text(encoding="utf-8"))
     assert result["hypothesis_confirmed"] is True and not any(NOT_CONFIRMED in w for w in result["warnings"])
     assert NOT_CONFIRMED not in process.stdout
-    assert result["comparison"]["clear_goal"]["all"][CELL]["hypothesis_confirmed"] is True
+    assert result["comparison"]["clear_delta"]["all"][CELL]["hypothesis_confirmed"] is True
 
 
 def test_stdout_reports_the_primary_verdict_with_the_context_needed_to_read_it(ok_run):
     process, _ = ok_run
     text = process.stdout
-    for needle in ("clear_goal", "all", CELL, "CHRL", "Baseline", "n_pairs", "effect", "meets_expected_direction",
+    for needle in ("clear_delta", "all", CELL, "CHRL", "Baseline", "n_pairs", "effect", "meets_expected_direction",
                    "share_at_one", "informative"):
         assert needle in text, needle
     assert "Kostenhäufigkeit" in text  # Hinweis: die Differenz kann teils verschiedene Kostenhäufigkeit abbilden
@@ -413,7 +414,7 @@ def test_nan_trends_carry_the_reason_and_are_counted_on_stdout(tmp_path):
     result = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))
     assert result["primary"]["result"]["n_pairs"] == 3 and result["primary"]["result"]["incomplete"] is True
     assert result["primary"]["result"]["n_chrl"] == 3
-    assert any("clear_goal" in w and "Trend" in w for w in result["warnings"])
+    assert any("clear_delta" in w and "Trend" in w for w in result["warnings"])
 
 
 # ---------- Maskierung der Abbildungen ----------

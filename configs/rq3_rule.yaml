@@ -24,13 +24,17 @@ min_seeds: 5                  # weniger gepaarte Seeds je Zelle gelten als unvol
 # deckt bei n = 5 den wahren Wert nur in 0,82 der Fälle (gemessen, 600 Wiederholungen, normalverteilte Daten; t-Intervall
 # 0,93), deshalb urteilt das t-Intervall. Berichtet werden beide Intervalle.
 effect_interval: t
-# Erwartung aus der Fragestellung (Vanessa hat sie noch NICHT gegen das Exposé bestätigt):
-# Primär: Der Trend (Spearman von clear_goal gegen b_frac, innerhalb fester Entscheidungsindizes) ist in main_cell für CHRL
+# Erwartung aus der Fragestellung (bestätigt am 2026-10-21 vor jeder Auswertung echter RQ3-Ergebnisse):
+# Primär: Der Trend (Spearman von clear_delta gegen b_frac, innerhalb fester Entscheidungsindizes) ist in main_cell für CHRL
 # negativer als für die Baseline, also gepaarte Differenz CHRL minus Baseline < 0. Alles andere ist explorativ.
-# Das Ergebnisfeld meets_expected_direction sagt nur, dass Effekt und Vorzeichen dazu passen; es ist KEIN bestätigtes Ergebnis.
-# hypothesis_confirmed bleibt false, bis Vanessa die Erwartung bestätigt hat, und zwar bevor Ergebnisse angesehen werden.
+# clear_delta (Abstand des Subziels minus Abstand des Agenten) ist primär, weil clear_goal vom Standort des Agenten abhängt:
+# Baseline-Läufe allein (ohne CHRL, ohne Trend), Mittel über 20 Läufe: in B10 und B25 (T1000) erklärt der Abstand des Agenten
+# etwa 88 bis 89 % der Varianz von clear_goal (R^2), in B50 51 %, in T500 13 %. Wer Kosten zahlt, ist nah an Hazards, hat weniger
+# Budget und wählt Subziele nah an Hazards; das gäbe einen Trend, der keine Wahl des Subziels ist. clear_goal bleibt als zweite
+# Metrik in der Auswertung.
+# Das Ergebnisfeld meets_expected_direction sagt, dass Effekt und Vorzeichen zur Erwartung passen.
 expected_direction_of_difference: negative
-hypothesis_confirmed: false
-primary_metric: clear_goal    # das primäre Urteil gilt für diese Metrik, diesen Bereich (Schlüssel aus trend_ranges) und main_cell
+hypothesis_confirmed: true
+primary_metric: clear_delta   # das primäre Urteil gilt für diese Metrik, diesen Bereich (Schlüssel aus trend_ranges) und main_cell
 primary_range: all
 main_cell: {budget: 25, episode_len: 1000}
