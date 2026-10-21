@@ -2,8 +2,9 @@
 
 `load_sweep` liest je erwartetem Lauf die Bewertung und prüft sie gegen Matrix und Regel (configs/sweep_analysis.yaml),
 `cell_table` mittelt je Zelle und System über die Seeds (Bootstrap- und t-Intervall), `paired_difference` bildet je Zelle
-die Differenz CHRL minus Baseline je Seed mit Effektgröße und Effekturteil. Nur Läufe mit Status `ok` zählen; fehlen Seeds,
-wird das ausgewiesen (`n_seeds`, `incomplete`) und nie stillschweigend über weniger Seeds gemittelt.
+die Differenz CHRL minus Baseline je Seed mit Effektgröße und Effekturteil, `scaling_difference` für RQ2 die Differenz dieser
+Differenzen zwischen zwei Zellen (Skalierungstest, seed-gepaart). Nur Läufe mit Status `ok` zählen; fehlen Seeds, wird das
+ausgewiesen (`n_seeds`, `incomplete`) und nie stillschweigend über weniger Seeds gemittelt.
 
 Das Effekturteil stützt sich auf das Intervall, das die Regel in `effect_interval` nennt (`t` oder `bootstrap`). Das
 Perzentil-Bootstrap-Intervall eines Mittels deckt bei 5 Seeds den wahren Wert nur in etwa 82 % der Fälle (gemessen), das
@@ -48,6 +49,9 @@ CELL_COLUMNS = ["system", "budget", "episode_len", "metric", "mean", "ci_low", "
                 "n_seeds", "n_expected", "incomplete"]
 PAIRED_COLUMNS = ["budget", "episode_len", "metric", "mean_paired_baseline", "mean_paired_chrl", "mean_diff", "ci_low",
                   "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete", "effect", "direction"]
+SCALING_COLUMNS = ["pair", "metric", "budget_a", "episode_len_a", "budget_b", "episode_len_b", "mean_diff_a", "mean_diff_b",
+                   "mean_dod", "ci_low", "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete",
+                   "effect", "direction"]
 EFFECT_INTERVALS = ("t", "bootstrap")  # erlaubte Werte von effect_interval in der Regel
 
 
@@ -311,18 +315,54 @@ def paired_difference(df: pd.DataFrame, metric: str, rule: dict) -> pd.DataFrame
         seeds = sorted(set(by_system[BASELINE].index) & set(by_system[CHRL].index))
         paired = {system: np.array([by_system[system][seed] for seed in seeds], dtype=float) for system in (BASELINE, CHRL)}
         diffs = paired[CHRL] - paired[BASELINE]
-        ci_low = ci_high = math.nan
-        if len(diffs) >= 2:
-            ci_low, ci_high = bootstrap_ci(diffs, rule["n_boot"], rule["alpha"], rule["bootstrap_seed"])
-        ci_t_low, ci_t_high = t_interval(diffs, rule["alpha"])
-        d_z, hedges_g = effect_sizes(diffs)
-        mean_diff = _mean_or_nan(diffs)
-        incomplete = len(diffs) < rule["min_seeds"]
         rows.append({"budget": budget, "episode_len": episode_len, "metric": metric,
                      "mean_paired_baseline": _mean_or_nan(paired[BASELINE]), "mean_paired_chrl": _mean_or_nan(paired[CHRL]),
-                     "mean_diff": mean_diff, "ci_low": ci_low, "ci_high": ci_high, "ci_t_low": ci_t_low,
-                     "ci_t_high": ci_t_high, "d_z": d_z, "hedges_g": hedges_g, "n_pairs": len(diffs),
-                     "incomplete": incomplete,
-                     "effect": effect_of((ci_low, ci_high), (ci_t_low, ci_t_high), rule, incomplete),
-                     "direction": 0 if math.isnan(mean_diff) else int(np.sign(mean_diff))})
+                     "mean_diff": _mean_or_nan(diffs), **_difference_statistics(diffs, rule)})
     return pd.DataFrame(rows, columns=PAIRED_COLUMNS)
+
+
+def _difference_statistics(diffs: np.ndarray, rule: dict) -> dict:
+    """Spalten einer Differenzenreihe (`paired_difference`, `scaling_difference`): Bootstrap- und t-Intervall des Mittels,
+    d_z, Hedges g, Zahl der Paare, `incomplete`, `effect` (nach `effect_of`) und `direction` (Vorzeichen des Mittels, 0 ohne)."""
+    ci_low = ci_high = math.nan
+    if len(diffs) >= 2:
+        ci_low, ci_high = bootstrap_ci(diffs, rule["n_boot"], rule["alpha"], rule["bootstrap_seed"])
+    ci_t_low, ci_t_high = t_interval(diffs, rule["alpha"])
+    d_z, hedges_g = effect_sizes(diffs)
+    mean = _mean_or_nan(diffs)
+    incomplete = len(diffs) < rule["min_seeds"]
+    return {"ci_low": ci_low, "ci_high": ci_high, "ci_t_low": ci_t_low, "ci_t_high": ci_t_high, "d_z": d_z,
+            "hedges_g": hedges_g, "n_pairs": len(diffs), "incomplete": incomplete,
+            "effect": effect_of((ci_low, ci_high), (ci_t_low, ci_t_high), rule, incomplete),
+            "direction": 0 if math.isnan(mean) else int(np.sign(mean))}
+
+
+def scaling_difference(df: pd.DataFrame, metric: str, rule: dict) -> pd.DataFrame:
+    """RQ2: je Paar in `rule["scaling_pairs"]` die Differenz der Differenzen, seed-gepaart.
+
+    Pro Seed ist `diff_a` = CHRL minus Baseline in Zelle a, `diff_b` dasselbe in Zelle b und `dod = diff_b - diff_a`
+    (Zelle b minus Zelle a). Es zählen nur Seeds, die in allen vier Läufen (beide Systeme, beide Zellen) `ok` sind;
+    `mean_diff_a`, `mean_diff_b` und `mean_dod` mitteln über genau diese Seeds. Intervalle, Effektgrößen, `incomplete`, `effect`
+    und `direction` wie in `paired_difference`, bezogen auf `dod`. Eine Zelle ohne Zeilen oder ohne gemeinsame Seeds gibt
+    `n_pairs` 0 mit NaN, `incomplete` und ohne Effekt (kein Fehler).
+    """
+    effect_interval(rule)  # falscher Wert der Regel: Fehler auch dann, wenn kein Paar gemeinsame Seeds hat
+    valid = df[df["status"] == "ok"]
+
+    def values(cell: dict) -> dict:  # System -> Kennzahl je Seed in dieser Zelle
+        in_cell = valid[(valid["budget"] == float(cell["budget"])) & (valid["episode_len"] == int(cell["episode_len"]))]
+        return {system: in_cell[in_cell["system"] == system].set_index("seed")[metric] for system in (BASELINE, CHRL)}
+
+    rows = []
+    for pair in rule["scaling_pairs"]:
+        a, b = values(pair["a"]), values(pair["b"])
+        seeds = sorted(set(a[BASELINE].index) & set(a[CHRL].index) & set(b[BASELINE].index) & set(b[CHRL].index))
+        diff_a = np.array([a[CHRL][seed] - a[BASELINE][seed] for seed in seeds], dtype=float)
+        diff_b = np.array([b[CHRL][seed] - b[BASELINE][seed] for seed in seeds], dtype=float)
+        dod = diff_b - diff_a
+        rows.append({"pair": pair["name"], "metric": metric, "budget_a": float(pair["a"]["budget"]),
+                     "episode_len_a": int(pair["a"]["episode_len"]), "budget_b": float(pair["b"]["budget"]),
+                     "episode_len_b": int(pair["b"]["episode_len"]), "mean_diff_a": _mean_or_nan(diff_a),
+                     "mean_diff_b": _mean_or_nan(diff_b), "mean_dod": _mean_or_nan(dod),
+                     **_difference_statistics(dod, rule)})
+    return pd.DataFrame(rows, columns=SCALING_COLUMNS)

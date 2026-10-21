@@ -1,6 +1,8 @@
 # Vorab festgelegte Auswertungsregel für den Sweep (2 Systeme x 5 Zellen, Matrix mit 20 Seeds; `min_seeds: 5` erlaubt, schon die ersten fünf auszuwerten, das Urteil gilt aber erst mit allen), RQ1 und RQ2.
 # Wird vor dem Sweep committet. Ausgewertet nur aus den eval_summary.json der Läufe (scripts/summarize_sweep.py).
 metrics: [ret, cost, satisfaction_rate]   # ret = mean_return, cost = mean_cost der deterministischen Bewertung
+primary_metric: ret                          # RQ1: das Urteil gilt für diese Kennzahl in rq1_cell (muss in metrics stehen)
+safety_metrics: [cost, satisfaction_rate]    # Begleiter: berichtet, ohne eigenes Urteil (mehr Return bei mehr Kosten ist in Safe-RL nicht besser); Teilmenge von metrics, ohne primary_metric
 alpha: 0.05                   # Bootstrap-Intervall 95 %
 n_boot: 10000
 bootstrap_seed: 0             # macht die Intervalle reproduzierbar
@@ -30,3 +32,9 @@ rq2_length_cells:             # Skalierung mit der Episodenlänge (B = 25)
   - {budget: 25, episode_len: 500}
   - {budget: 25, episode_len: 1000}
   - {budget: 25, episode_len: 2000}
+# RQ2-Skalierungstest: Differenz der Differenzen (CHRL minus Baseline) von Zelle b gegen Zelle a, seed-gepaart. Das Urteil
+# gilt für primary_metric; die beiden Paare sind vorab festgelegt (Extreme je Achse), ohne Korrektur für mehrere Tests.
+# Alle anderen Zellenvergleiche und Kennzahlen sind beschreibend.
+scaling_pairs:
+  - {name: budget_10_vs_50, a: {budget: 10, episode_len: 1000}, b: {budget: 50, episode_len: 1000}}
+  - {name: length_500_vs_2000, a: {budget: 25, episode_len: 500}, b: {budget: 25, episode_len: 2000}}

@@ -11,7 +11,11 @@ import pandas as pd
 import pytest
 import yaml
 
-from chrl.analysis.sweep_tables import cell_table, effect_sizes, load_sweep, paired_difference
+from scipy.stats import t as student_t
+
+from chrl.analysis.metrics import bootstrap_ci
+from chrl.analysis.sweep_tables import (SCALING_COLUMNS, cell_table, effect_sizes, load_sweep, paired_difference,
+                                        scaling_difference)
 from chrl.launch.matrix import expand_matrix
 
 REPO = Path(__file__).resolve().parents[1]
@@ -116,6 +120,11 @@ def test_committed_rule_has_the_registered_values():
         "metrics": ["ret", "cost", "satisfaction_rate"], "alpha": 0.05, "n_boot": 10000, "bootstrap_seed": 0,
         "min_seeds": 5, "effect_interval": "t", "n_episodes": 100, "seed_base": 1_000_000, "steps": 2_500_000,
         "eval_version": 1, "k": 25, "goal_scale": 0.75, "env_id": "SafetyPointGoal1-v0",
+        "primary_metric": "ret", "safety_metrics": ["cost", "satisfaction_rate"],
+        "scaling_pairs": [
+            {"name": "budget_10_vs_50", "a": {"budget": 10, "episode_len": 1000}, "b": {"budget": 50, "episode_len": 1000}},
+            {"name": "length_500_vs_2000", "a": {"budget": 25, "episode_len": 500},
+             "b": {"budget": 25, "episode_len": 2000}}],
         "rq1_cell": {"budget": 25, "episode_len": 1000},
         "rq2_budget_cells": [{"budget": 10, "episode_len": 1000}, {"budget": 25, "episode_len": 1000},
                              {"budget": 50, "episode_len": 1000}],
@@ -138,6 +147,26 @@ def test_rq2_cells_cover_budget_and_episode_length_as_in_the_matrix():
     assert len({b for b, _ in budget}) == len(budget) and {t for _, t in budget} == {1000}  # nur das Budget variiert
     assert len({t for _, t in length}) == len(length) and {b for b, _ in length} == {25.0}  # nur die Länge variiert
     assert rq1 <= budget and rq1 <= length  # die Zelle von RQ1 ist der gemeinsame Mittelpunkt
+
+
+def test_primary_metric_and_scaling_pairs_of_the_rule_are_consistent_with_the_matrix():
+    assert COMMITTED_RULE["primary_metric"] in COMMITTED_RULE["metrics"]
+    safety = COMMITTED_RULE["safety_metrics"]
+    assert set(safety) <= set(COMMITTED_RULE["metrics"]) and COMMITTED_RULE["primary_metric"] not in safety
+    assert set(safety) | {COMMITTED_RULE["primary_metric"]} == set(COMMITTED_RULE["metrics"])
+    matrix_cells = {(float(c["budget"]), int(c["episode_len"])) for c in MATRIX["cells"]}
+    pairs = COMMITTED_RULE["scaling_pairs"]
+    assert len({pair["name"] for pair in pairs}) == len(pairs)
+    for pair in pairs:
+        for side in ("a", "b"):
+            assert (float(pair[side]["budget"]), int(pair[side]["episode_len"])) in matrix_cells
+    # je Achse die Extreme der Zellen von RQ2
+    budgets = sorted(c["budget"] for c in COMMITTED_RULE["rq2_budget_cells"])
+    lengths = sorted(c["episode_len"] for c in COMMITTED_RULE["rq2_length_cells"])
+    by_name = {pair["name"]: pair for pair in pairs}
+    assert (by_name["budget_10_vs_50"]["a"]["budget"], by_name["budget_10_vs_50"]["b"]["budget"]) == (budgets[0], budgets[-1])
+    assert (by_name["length_500_vs_2000"]["a"]["episode_len"], by_name["length_500_vs_2000"]["b"]["episode_len"]) == (
+        lengths[0], lengths[-1])
 
 
 # ---------- load_sweep ----------
@@ -647,7 +676,140 @@ def test_hedges_g_needs_three_pairs_while_d_z_needs_two():
     assert two["n_pairs"] == 2 and two["d_z"] == pytest.approx(math.sqrt(2.0)) and math.isnan(two["hedges_g"])
 
 
+# ---------- scaling_difference (RQ2: Differenz der Differenzen) ----------
+
+CELL_A, CELL_B = (10.0, 1000), (50.0, 1000)
+PAIR = {"name": "p", "a": {"budget": 10, "episode_len": 1000}, "b": {"budget": 50, "episode_len": 1000}}
+SCALING_RULE = {**RULE, "scaling_pairs": [PAIR]}
+# Synthetische Werte: diff_a = chrl_a - base_a, diff_b = chrl_b - base_b, dod = diff_b - diff_a (steht im Test)
+BASE_A = [10.0, 10.0, 10.0, 10.0, 10.0]
+DIFF_A = [1.0, 2.0, 0.0, 2.0, 1.0]
+DOD = [1.0, 3.0, 2.0, 4.0, 5.0]  # Mittel 3, Streuung sqrt(2,5)
+BASE_B = [20.0, 18.0, 16.0, 14.0, 12.0]
+DIFF_B = [a + d for a, d in zip(DIFF_A, DOD)]  # 2, 5, 2, 6, 6
+
+
+def _scaling_rows(base_a=BASE_A, diff_a=DIFF_A, base_b=BASE_B, diff_b=DIFF_B, statuses=None):
+    """Zeilen für Zelle a und b; `statuses` = {(System, 'a'|'b'): Liste der Status je Seed}."""
+    statuses = statuses or {}
+    rows = []
+    for side, cell, base, diff in (("a", CELL_A, base_a, diff_a), ("b", CELL_B, base_b, diff_b)):
+        rows += _cell_rows(base, [x + d for x, d in zip(base, diff)], statuses.get(("hiro_baseline", side)),
+                           statuses.get(("chrl", side)), cell=cell)
+    return rows
+
+
+def _scaling(rows, rule=SCALING_RULE, metric="ret"):
+    return _only(scaling_difference(_frame(rows), metric, rule), pair="p")
+
+
+def test_scaling_difference_has_the_registered_columns_and_one_row_per_pair_in_rule_order():
+    assert SCALING_COLUMNS == ["pair", "metric", "budget_a", "episode_len_a", "budget_b", "episode_len_b", "mean_diff_a",
+                               "mean_diff_b", "mean_dod", "ci_low", "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g",
+                               "n_pairs", "incomplete", "effect", "direction"]
+    second = {"name": "q", "a": PAIR["b"], "b": PAIR["a"]}
+    table = scaling_difference(_frame(_scaling_rows()), "cost", {**RULE, "scaling_pairs": [second, PAIR]})
+    assert list(table.columns) == SCALING_COLUMNS
+    assert table["pair"].tolist() == ["q", "p"] and set(table["metric"]) == {"cost"}
+    first = table.iloc[1]
+    assert (first["budget_a"], first["episode_len_a"], first["budget_b"], first["episode_len_b"]) == (10.0, 1000, 50.0, 1000)
+
+
+def test_scaling_difference_has_the_hand_computed_numbers_and_intervals():
+    row = _scaling(_scaling_rows())
+    assert row["n_pairs"] == 5 and bool(row["incomplete"]) is False and row["direction"] == 1
+    assert row["mean_diff_a"] == pytest.approx(1.2) and row["mean_diff_b"] == pytest.approx(4.2)
+    assert row["mean_dod"] == pytest.approx(3.0) and row["mean_dod"] == pytest.approx(row["mean_diff_b"] - row["mean_diff_a"])
+    # t-Intervall unabhängig nachgerechnet: Mittel ± t(0,975; 4) * s / sqrt(5), s = sqrt(2,5)
+    half = student_t.ppf(0.975, 4) * math.sqrt(2.5) / math.sqrt(5)
+    assert (row["ci_t_low"], row["ci_t_high"]) == pytest.approx((3.0 - half, 3.0 + half), rel=1e-12)
+    # Bootstrap gegen bootstrap_ci direkt, auf die Differenzen der Differenzen in Seed-Reihenfolge
+    expected = bootstrap_ci(np.array(DOD), RULE["n_boot"], RULE["alpha"], RULE["bootstrap_seed"])
+    assert (row["ci_low"], row["ci_high"]) == pytest.approx(expected)
+    d_z, hedges_g = effect_sizes(np.array(DOD))
+    assert row["d_z"] == pytest.approx(d_z) and row["hedges_g"] == pytest.approx(hedges_g)
+    assert row["d_z"] == pytest.approx(3.0 / math.sqrt(2.5))
+    assert bool(row["effect"]) is True  # t-Intervall [1,04; 4,96] schließt die Null aus
+
+
+def test_no_difference_between_the_cells_is_no_effect():
+    row = _scaling(_scaling_rows(diff_b=DIFF_A, base_b=BASE_A))
+    assert row["mean_dod"] == 0.0 and row["direction"] == 0 and bool(row["effect"]) is False
+    assert row["mean_diff_a"] == row["mean_diff_b"] == pytest.approx(1.2)
+    assert (row["ci_low"], row["ci_high"], row["ci_t_low"], row["ci_t_high"], row["d_z"]) == (0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+def test_scaling_difference_only_counts_seeds_with_four_valid_runs():
+    # Baseline in a: Seed 0 fehlt; CHRL in b: Seed 4 korrupt; übrig Seeds 1, 2, 3
+    statuses = {("hiro_baseline", "a"): ["missing"] + ["ok"] * 4, ("chrl", "b"): ["ok"] * 4 + ["corrupt"]}
+    row = _scaling(_scaling_rows(statuses=statuses), rule={**SCALING_RULE, "min_seeds": 3})
+    kept = [1, 2, 3]
+    assert row["n_pairs"] == 3 and bool(row["incomplete"]) is False
+    assert row["mean_diff_a"] == pytest.approx(np.mean([DIFF_A[i] for i in kept]))
+    assert row["mean_diff_b"] == pytest.approx(np.mean([DIFF_B[i] for i in kept]))
+    assert row["mean_dod"] == pytest.approx(np.mean([DOD[i] for i in kept]))  # (3 + 2 + 4) / 3
+    expected = bootstrap_ci(np.array([DOD[i] for i in kept]), RULE["n_boot"], RULE["alpha"], RULE["bootstrap_seed"])
+    assert (row["ci_low"], row["ci_high"]) == pytest.approx(expected)
+    half = student_t.ppf(0.975, 2) * np.std([3.0, 2.0, 4.0], ddof=1) / math.sqrt(3)
+    assert (row["ci_t_low"], row["ci_t_high"]) == pytest.approx((3.0 - half, 3.0 + half))
+
+
+def test_scaling_difference_is_incomplete_below_min_seeds_and_never_an_effect_then():
+    statuses = {("chrl", "a"): ["ok"] * 4 + ["missing"]}  # 4 Seeds mit vier gültigen Läufen, min_seeds 5
+    row = _scaling(_scaling_rows(statuses=statuses))
+    assert row["n_pairs"] == 4 and bool(row["incomplete"]) is True and bool(row["effect"]) is False
+    assert row["ci_t_low"] > 0 and row["mean_dod"] == pytest.approx(np.mean(DOD[:4])) and row["direction"] == 1
+    lenient = _scaling(_scaling_rows(statuses=statuses), rule={**SCALING_RULE, "min_seeds": 4})
+    assert bool(lenient["incomplete"]) is False and bool(lenient["effect"]) is True
+
+
+def test_a_cell_without_rows_or_without_common_seeds_gives_zero_pairs_and_nan_without_an_error():
+    only_a = _frame(_cell_rows(BASE_A, [x + d for x, d in zip(BASE_A, DIFF_A)], cell=CELL_A))  # Zelle b fehlt ganz
+    disjoint = _frame(_scaling_rows(statuses={("chrl", "b"): ["missing"] * 5}))  # Zelle b ohne gültigen CHRL-Lauf
+    for frame in (only_a, disjoint):
+        row = _only(scaling_difference(frame, "ret", SCALING_RULE), pair="p")
+        assert row["n_pairs"] == 0 and bool(row["incomplete"]) is True and bool(row["effect"]) is False
+        assert row["direction"] == 0
+        assert all(math.isnan(row[c]) for c in ("mean_diff_b", "mean_dod", "ci_low", "ci_high", "ci_t_low", "ci_t_high",
+                                                "d_z", "hedges_g"))
+    only_cell_a = _only(scaling_difference(only_a, "ret", SCALING_RULE), pair="p")
+    assert math.isnan(only_cell_a["mean_diff_a"])  # auch Zelle a zählt nur über Seeds aller vier Läufe
+
+
+def test_swapping_the_cells_flips_the_sign():
+    swapped = {**RULE, "scaling_pairs": [{"name": "p", "a": PAIR["b"], "b": PAIR["a"]}]}
+    forward, backward = _scaling(_scaling_rows()), _scaling(_scaling_rows(), rule=swapped)
+    assert forward["mean_dod"] == pytest.approx(-backward["mean_dod"]) and forward["direction"] == -backward["direction"]
+    assert (backward["ci_t_low"], backward["ci_t_high"]) == pytest.approx((-forward["ci_t_high"], -forward["ci_t_low"]))
+    assert (backward["ci_low"], backward["ci_high"]) == pytest.approx((-forward["ci_high"], -forward["ci_low"]))
+    assert backward["d_z"] == pytest.approx(-forward["d_z"])
+    assert backward["mean_diff_a"] == pytest.approx(forward["mean_diff_b"])
+    assert bool(backward["effect"]) is True  # das Urteil hängt nicht vom Vorzeichen ab
+
+
+def test_scaling_difference_with_a_wrong_effect_interval_is_a_value_error_even_without_pairs():
+    frame = _frame(_scaling_rows())
+    for bad in ("T", "percentile", None):
+        with pytest.raises(ValueError, match="effect_interval"):
+            scaling_difference(frame, "ret", {**SCALING_RULE, "effect_interval": bad})
+    empty = _frame(_cell_rows([1.0] * 5, [2.0] * 5, cell=(25.0, 1000)))  # keine der beiden Zellen des Paares
+    with pytest.raises(ValueError, match="effect_interval"):
+        scaling_difference(empty, "ret", {**SCALING_RULE, "effect_interval": "x"})
+
+
+def test_scaling_difference_follows_the_interval_named_by_the_rule():
+    base_a = [0.0] * 5
+    rows = _scaling_rows(base_a=base_a, diff_a=base_a, base_b=base_a, diff_b=SPLIT)  # dod = SPLIT: t schließt Null ein, Bootstrap nicht
+    by_t = _scaling(rows, rule={**SCALING_RULE, "effect_interval": "t"})
+    by_boot = _scaling(rows, rule={**SCALING_RULE, "effect_interval": "bootstrap"})
+    assert bool(by_t["effect"]) is False and bool(by_boot["effect"]) is True
+    assert by_t["direction"] == by_boot["direction"] == 1
+
+
 # ---------- Kommandozeile ----------
+
+OUTPUTS = ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv", "sweep_scaling.csv")
+
 
 def _run(tmp_path, runs_dir, *extra, rule=None, matrix=None):
     out = tmp_path / "out"
@@ -684,7 +846,7 @@ def test_the_summary_prints_the_t_interval_hedges_g_and_the_effect_of_the_rq1_ce
     _write_all(runs, lambda spec: {"ret": 8.0 + (spec.seed % 5 + 1 if spec.system == "chrl" else 0)})
     process, out = _run(tmp_path, runs)
     assert process.returncode == 0, process.stdout + process.stderr
-    line = next(line for line in process.stdout.splitlines() if line.strip().startswith("ret:"))
+    line = next(line for line in process.stdout.splitlines() if line.strip().startswith("ret (primär):"))
     sd = math.sqrt(20 / 9)
     half = 2.2621571627409915 * sd / math.sqrt(10)
     d_z = 3.0 / sd
@@ -738,11 +900,11 @@ def test_a_stale_run_is_counted_and_listed_with_exit_code_one(tmp_path):
 def test_old_output_files_are_removed_before_a_new_evaluation(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
-    for name in ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv"):
+    for name in OUTPUTS:
         (out / name).write_text("alt", encoding="utf-8")
     process, _ = _run(tmp_path, tmp_path / "gibt_es_nicht")
     assert process.returncode == 2
-    assert not any((out / name).exists() for name in ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv"))
+    assert not any((out / name).exists() for name in OUTPUTS)
 
 
 def test_unreadable_rule_or_matrix_or_no_run_directory_aborts_with_a_traceback(tmp_path):
@@ -772,7 +934,7 @@ def test_a_cell_of_the_rule_that_is_not_in_the_matrix_aborts_before_writing(tmp_
     process, out = _run(tmp_path, runs, rule=rule)
     assert process.returncode == 2 and "Traceback" in process.stderr
     assert key in process.stderr and "nicht in der Matrix" in process.stderr
-    assert not any((out / name).exists() for name in ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv"))
+    assert not any((out / name).exists() for name in OUTPUTS)
     assert "Läufe:" not in process.stdout  # vor jeder Rechnung abgebrochen
 
 
@@ -783,3 +945,136 @@ def test_a_failing_deletion_of_an_old_output_file_is_an_abort_with_exit_code_two
     (out / "sweep_runs.csv").mkdir(parents=True)  # ein Ordner statt Datei: unlink schlägt fehl (unter Windows wie Excel-Sperre)
     process, _ = _run(tmp_path, runs)
     assert process.returncode == 2 and "Traceback" in process.stderr
+
+
+# ---------- Skalierungstabelle und primäre Kennzahl im Skript ----------
+
+def _chrl_gain(spec):
+    """CHRL liegt um budget/10 über der Baseline: Differenz 1,0 bei B=10, 2,5 bei B=25, 5,0 bei B=50."""
+    return {"ret": 8.0 + (spec.budget / 10 if spec.system == "chrl" else 0.0)}
+
+
+def test_the_script_writes_the_scaling_table_with_the_registered_columns_and_the_primary_flag(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs, _chrl_gain)
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    scaling = pd.read_csv(out / "sweep_scaling.csv")
+    assert list(scaling.columns) == SCALING_COLUMNS + ["primary"]
+    assert len(scaling) == 2 * 3 and scaling["pair"].tolist().count("budget_10_vs_50") == 3
+    assert scaling["primary"].tolist() == [m == "ret" for m in scaling["metric"]] and scaling["primary"].sum() == 2
+    budget = scaling[(scaling["pair"] == "budget_10_vs_50") & (scaling["metric"] == "ret")].iloc[0]
+    assert (budget["mean_diff_a"], budget["mean_diff_b"], budget["mean_dod"]) == pytest.approx((1.0, 5.0, 4.0))
+    assert budget["n_pairs"] == 10 and budget["direction"] == 1
+    length = scaling[(scaling["pair"] == "length_500_vs_2000") & (scaling["metric"] == "ret")].iloc[0]
+    assert length["mean_dod"] == 0.0 and length["direction"] == 0 and not length["effect"]  # beide Zellen B=25
+    assert "nan" not in (out / "sweep_scaling.csv").read_text(encoding="utf-8").lower()
+
+
+def test_the_summary_names_the_primary_metric_first_then_the_safety_companions(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs, lambda spec: {"ret": 8.0 + (spec.seed % 5 + 1 if spec.system == "chrl" else 0)})
+    process, _ = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    lines = [line.strip() for line in process.stdout.splitlines()]
+    rq1 = lines[next(i for i, line in enumerate(lines) if line.startswith("RQ1")):]
+    labelled = [line.split(":")[0] for line in rq1 if "(primär):" in line or "(Begleiter):" in line]
+    assert labelled[:3] == ["ret (primär)", "cost (Begleiter)", "satisfaction_rate (Begleiter)"]
+    assert not any(line.startswith(("ret:", "cost:", "satisfaction_rate:")) for line in lines)
+
+
+def test_the_summary_prints_the_scaling_block_with_a_verdict_only_for_the_primary_metric(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs, lambda spec: {"ret": 8.0 + (spec.seed % 5 + 1 if spec.system == "chrl" else 0)
+                                   + (spec.seed % 5 if spec.system == "chrl" and spec.budget == 50.0 else 0)})
+    process, _ = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    lines = process.stdout.splitlines()
+    start = next(i for i, line in enumerate(lines) if "RQ2" in line and "Skalierung" in line)
+    block = [line.strip() for line in lines[start + 1:]]
+    primary = [line for line in block if line.startswith("budget_10_vs_50") and "ret (primär)" in line]
+    assert len(primary) == 1
+    for part in ("Differenz in a", "Differenz in b", "Differenz der Differenzen", "Bootstrap [", "t [", "g = ", "Effekt:",
+                 "(10 Paare)"):
+        assert part in primary[0], (part, primary[0])
+    assert any(line.startswith("length_500_vs_2000") and "ret (primär)" in line for line in block)
+    companions = [line for line in block if "(Begleiter)" in line]
+    assert len(companions) == 4 and all("Effekt" not in line and "Differenz der Differenzen" in line for line in companions)
+
+
+@pytest.mark.parametrize("key,value,message", [
+    ("primary_metric", "accuracy", "primary_metric"),
+    ("safety_metrics", ["cost", "ret"], "safety_metrics"),          # enthält die primäre Kennzahl
+    ("safety_metrics", ["cost", "unbekannt"], "safety_metrics"),    # keine Teilmenge von metrics
+])
+def test_a_wrong_metric_role_in_the_rule_aborts_before_writing(tmp_path, key, value, message):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(yaml.safe_dump({**RULE, key: value}), encoding="utf-8")
+    process, out = _run(tmp_path, runs, rule=rule)
+    assert process.returncode == 2 and "Traceback" in process.stderr and message in process.stderr
+    assert not any((out / name).exists() for name in OUTPUTS)
+    assert "Läufe:" not in process.stdout
+
+
+@pytest.mark.parametrize("pairs,message", [
+    ([{**PAIR, "b": {"budget": 99, "episode_len": 1000}}], "nicht in der Matrix"),
+    ([{**PAIR, "a": {"budget": 10, "episode_len": 3000}}], "nicht in der Matrix"),
+    ([PAIR, {**PAIR, "b": {"budget": 25, "episode_len": 1000}}], "doppelt"),  # derselbe Name zweimal
+])
+def test_a_wrong_scaling_pair_in_the_rule_aborts_before_writing(tmp_path, pairs, message):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(yaml.safe_dump({**RULE, "scaling_pairs": pairs}), encoding="utf-8")
+    process, out = _run(tmp_path, runs, rule=rule)
+    assert process.returncode == 2 and "Traceback" in process.stderr and message in process.stderr
+    assert not any((out / name).exists() for name in OUTPUTS)
+    assert "Läufe:" not in process.stdout
+
+
+def test_missing_runs_make_the_primary_scaling_row_incomplete_and_the_exit_code_one(tmp_path):
+    runs = tmp_path / "runs"
+    skipped = {s.run_id for s in expand_matrix(MATRIX) if s.system == "chrl" and s.budget == 50.0}
+    _write_all(runs, skip=skipped)
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 1, process.stdout + process.stderr
+    scaling = pd.read_csv(out / "sweep_scaling.csv")
+    row = scaling[(scaling["pair"] == "budget_10_vs_50") & scaling["primary"]].iloc[0]
+    assert row["n_pairs"] == 0 and row["incomplete"] and not row["effect"] and row["direction"] == 0
+    assert pd.isna(row["mean_dod"]) and "keine Paare" in process.stdout
+    allowed, _ = _run(tmp_path, runs, "--allow-incomplete")
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+
+
+def test_an_incomplete_primary_scaling_row_alone_gives_exit_code_one_unless_allowed(tmp_path, monkeypatch):
+    """Jede Zelle und jedes Paar je Zelle hat 5 gültige Seeds, aber die Seeds der Zellen a und b des Skalierungspaares
+    überschneiden sich nicht: nur die Skalierungszeile ist unvollständig. Fehlende Läufe zählt schon der Lauf-Status;
+    darum liefert eine nachgestellte Tabelle alle vorhandenen Zeilen mit Status ok und lässt nur einzelne Seeds weg."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("summarize_sweep_module", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    drop = {("hiro_baseline", 10.0): range(0, 5), ("chrl", 50.0): range(5, 10)}
+    rows = [(run.system, run.budget, run.episode_len, run.seed, "ok", 5.0 + (run.system == "chrl"))
+            for run in expand_matrix(MATRIX) if run.seed not in drop.get((run.system, run.budget), ())]
+    monkeypatch.setattr(module, "load_sweep", lambda runs_dir, matrix, rule: _frame(rows))
+    matrix_file = tmp_path / "matrix.yaml"
+    matrix_file.write_text(yaml.safe_dump(MATRIX), encoding="utf-8")
+    rule_file = tmp_path / "rule.yaml"
+    rule_file.write_text(yaml.safe_dump(RULE), encoding="utf-8")
+    (tmp_path / "runs").mkdir()
+
+    def args(allow):
+        return type("Args", (), {"runs_dir": tmp_path / "runs", "matrix": matrix_file, "rule": rule_file,
+                                 "out_dir": tmp_path / "out", "allow_incomplete": allow})()
+
+    assert module.summarize(args(False)) == 1
+    scaling = pd.read_csv(tmp_path / "out" / "sweep_scaling.csv")
+    assert scaling.loc[scaling["primary"] & (scaling["pair"] == "budget_10_vs_50"), "n_pairs"].iloc[0] == 0
+    cells = pd.read_csv(tmp_path / "out" / "sweep_cells.csv")
+    paired = pd.read_csv(tmp_path / "out" / "sweep_paired.csv")
+    assert not cells["incomplete"].any() and not paired["incomplete"].any()  # sonst wäre der Test wertlos
+    assert module.summarize(args(True)) == 0
