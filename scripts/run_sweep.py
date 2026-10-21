@@ -26,12 +26,16 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=1_000_000, help="Standard, wenn die Matrix kein `steps` je System nennt")
     p.add_argument("--agent-config", type=Path, default=REPO / "configs" / "agent_sac_lag.yaml")
     p.add_argument("--hiro-config", type=Path, default=REPO / "configs" / "hiro.yaml")
+    p.add_argument("--base-config", type=Path, default=REPO / "configs" / "base.yaml",
+                   help="Basis-Konfiguration (Umgebung); eine abweichende Datei geht als --config an jedes Trainingsskript")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="Hyperparameter für alle Läufe überschreiben")
     p.add_argument("--hiro-set", action="append", default=[], metavar="KEY=VALUE", help="Hierarchie-Einstellung für die hierarchischen Läufe überschreiben")
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="Befehle und Fingerabdrücke zeigen, nichts starten")
     args = p.parse_args()
 
+    if not args.base_config.exists():
+        sys.exit(f"Basis-Konfiguration {args.base_config} fehlt.")
     matrix = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     runs = expand_matrix(matrix)
     steps = {system: steps_for(matrix, system, args.steps) for system in matrix["systems"]}
@@ -51,6 +55,8 @@ def main() -> None:
         extra += ["--set", item]
     if args.agent_config != REPO / "configs" / "agent_sac_lag.yaml":
         extra += ["--agent-config", str(args.agent_config)]
+    if args.base_config != REPO / "configs" / "base.yaml":
+        extra += ["--config", str(args.base_config)]
     hiro_extra: list[str] = []  # nur die hierarchischen Skripte kennen diese Optionen
     if hiro_cfg is not None:
         if args.hiro_config != REPO / "configs" / "hiro.yaml":
@@ -64,7 +70,7 @@ def main() -> None:
         return command_for_system(spec, run_dir, steps[spec.system], REPO,
                                   extra + (hiro_extra if spec.system in _HIERARCHICAL else []))
 
-    env_id = load_config(REPO / "configs" / "base.yaml")["env_id"]
+    env_id = load_config(args.base_config)["env_id"]
     version = code_version(REPO)
 
     def fingerprint(spec):

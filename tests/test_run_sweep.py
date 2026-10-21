@@ -162,6 +162,35 @@ def test_a_k_that_does_not_divide_an_episode_length_is_caught_before_any_run_sta
     assert process.returncode != 0 and "k=7" in process.stdout + process.stderr
 
 
+_ONE_CELL = "systems: [sac_flat, hiro_baseline]\ncells:\n  - {budget: 25, episode_len: 1000}\nseeds: [0]\n"
+
+
+def test_without_base_config_the_commands_and_the_environment_stay_as_before(tmp_path):
+    process = _dry_run(tmp_path, _ONE_CELL)
+    assert process.returncode == 0, process.stdout + process.stderr
+    lines = process.stdout.splitlines()
+    assert len(lines) == 2 and all("--config" not in line.split("#")[0] for line in lines)
+    assert all("env=SafetyPointGoal1-v0" in line for line in lines)
+
+
+def test_a_base_config_sets_the_environment_and_goes_to_every_training_command(tmp_path):
+    base = tmp_path / "base_other.yaml"
+    base.write_text((CONFIGS / "base.yaml").read_text(encoding="utf-8").replace("Goal1", "Goal2"), encoding="utf-8")
+    matrix = tmp_path / "matrix.yaml"
+    matrix.write_text(_ONE_CELL, encoding="utf-8")
+    process = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "run_sweep.py"), "--config", str(matrix), "--runs-dir", str(tmp_path / "runs"),
+         "--dry-run", "--base-config", str(base)],
+        capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"})
+    assert process.returncode == 0, process.stdout + process.stderr
+    lines = process.stdout.splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        words = line.split("#")[0].split()
+        assert words[words.index("--config") + 1] == str(base)
+        assert "env=SafetyPointGoal2-v0" in line
+
+
 def test_dry_run_of_the_committed_sweep_lists_200_runs_with_both_systems_of_seed_zero_first(tmp_path):
     process = _dry_run(tmp_path, (CONFIGS / "sweep.yaml").read_text(encoding="utf-8"))
     assert process.returncode == 0, process.stdout + process.stderr

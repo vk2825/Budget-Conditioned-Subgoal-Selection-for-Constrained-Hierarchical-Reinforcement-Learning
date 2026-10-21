@@ -2,6 +2,8 @@
 
 Exit-Code 0: endgültige Wahl. 1: kein k zulässig. 2: Abbruch oder unvollständige Läufe (Wahl nur vorläufig).
 Alle Parameter der Probe (k-Werte, Seeds, Schritte, Episodenlänge) stehen in der Regel, nicht auf der Kommandozeile.
+Optionale Schlüssel der Regel (für eine andere Umgebung, siehe `chrl.analysis.k_probe`): `seed_ids`, `runs_prefix`,
+`env_id`, `min_return`. Ohne sie gilt das Verhalten des ersten k-Vergleichs (Seeds 0 bis `seeds - 1`, Ordner `hiro_probe_k<k>`).
 """
 import argparse
 import json
@@ -12,7 +14,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from chrl.analysis.k_probe import choose_k, verify_runs
+from chrl.analysis.k_probe import choose_k, expected_summary, rule_seed_ids, runs_dir_name, verify_runs
 from chrl.analysis.pilot import load_pilot_summaries
 
 REPO = Path(__file__).resolve().parents[1]
@@ -65,14 +67,12 @@ def evaluate(args: argparse.Namespace) -> int:
     rule = yaml.safe_load(args.rule.read_text(encoding="utf-8"))
     if rule["seeds"] < rule["min_seeds_feasible"]:
         raise ValueError(f"seeds={rule['seeds']} ist kleiner als min_seeds_feasible={rule['min_seeds_feasible']}")
-    run_ids = [f"{rule['system']}_B{rule['budget']:g}_T{rule['episode_len']}_s{seed}" for seed in range(rule["seeds"])]
+    run_ids = [f"{rule['system']}_B{rule['budget']:g}_T{rule['episode_len']}_s{seed}" for seed in rule_seed_ids(rule)]
     tables, reports = {}, {}
     for k in rule["ks"]:
-        runs_dir = args.runs_root / f"hiro_probe_k{k}"
+        runs_dir = args.runs_root / runs_dir_name(k, rule)
         runs = load_pilot_summaries(runs_dir, run_ids, rule["steps"], rule["budget"])
-        expected = {"k": k, "algo": rule["system"], "use_budget": False, "episode_len": rule["episode_len"],
-                    "goal_scale": rule["goal_scale_per_step"] * k}
-        tables[k] = verify_runs(runs, runs_dir, expected)
+        tables[k] = verify_runs(runs, runs_dir, expected_summary(k, rule))
         reports[k] = _report(runs_dir, tables[k])
     result = choose_k(tables, rule)
     for k, info in result["per_k"].items():
@@ -96,7 +96,7 @@ def evaluate(args: argparse.Namespace) -> int:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--runs-root", type=Path, default=REPO / "runs", help="enthält hiro_probe_k<k>/ je Wert von k")
+    p.add_argument("--runs-root", type=Path, default=REPO / "runs", help="enthält je Wert von k den Ordner <runs_prefix><k>/ (Standard hiro_probe_k<k>/)")
     p.add_argument("--rule", type=Path, default=REPO / "configs" / "k_probe_rule.yaml")
     p.add_argument("--out", type=Path, default=REPO / "results" / "k_probe.json")
     p.add_argument("--allow-incomplete", action="store_true",
