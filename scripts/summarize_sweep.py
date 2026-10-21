@@ -5,17 +5,19 @@ Liest `eval_summary.json` aller Läufe der Matrix aus `--runs-dir` und schreibt 
 `sweep_paired.csv` (je Zelle Differenz CHRL minus Baseline mit beiden Intervallen, Effektgröße und Effekturteil nach
 `effect_interval` der Regel) und `sweep_scaling.csv` (RQ2-Skalierungstest: je Paar der Regel `scaling_pairs` die Differenz
 der Differenzen zwischen zwei Zellen, seed-gepaart, für alle Kennzahlen; die Spalte `primary` markiert die primäre
-Kennzahl). Nicht vorhandene Werte (NaN) stehen als leeres CSV-Feld.
+Kennzahl). Beide Tabellen enden mit `role` (`primär`, `Begleiter` oder `beschreibend`) und `reading` (Deutung des Effekts
+in Worten, unter Beachtung der Richtung `better` je Kennzahl). Nicht vorhandene Werte (NaN) stehen als leeres CSV-Feld.
 
-Das Urteil (Effekt ja/nein) steht auf der Konsole nur für `primary_metric` der Regel; die Sicherheitsbegleiter
-(`safety_metrics`) werden ohne Urteil berichtet.
+Das vorab festgelegte Urteil (Effekt ja/nein) gilt nur für `primary_metric` der Regel in `rq1_cell` und für die primäre
+Kennzahl der Skalierung. Die Sicherheitsbegleiter (`safety_metrics`) zeigen auf der Konsole ebenfalls Effekt und Deutung,
+aber ausdrücklich als `beschreibend`.
 
 Exit-Code 0: vollständig (alle Läufe gültig, keine unvollständige Zelle, kein unvollständiges Paar und keine
 unvollständige Skalierungszeile der primären Kennzahl; mit `--allow-incomplete` auch sonst).
 Exit-Code 1: unvollständig oder teilweise fehlgeschlagen (Läufe nicht gültig, Zellen oder Paare mit zu wenigen Seeds,
 Skalierungszeile der primären Kennzahl mit zu wenigen Seeds, die in allen vier Läufen gültig sind).
 Exit-Code 2: Abbruch (Regel oder Matrix unlesbar, eine Zelle der Regel steht nicht in der Matrix, `primary_metric` oder
-`safety_metrics` passen nicht zu `metrics`, doppelter Paarname, kein einziger Laufordner), Traceback auf stderr; es
+`safety_metrics` passen nicht zu `metrics`, `better` passt nicht zu `metrics`, doppelter Paarname, kein einziger Laufordner), Traceback auf stderr; es
 bleibt keine Ausgabedatei zurück.
 """
 import argparse
@@ -26,7 +28,8 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from chrl.analysis.sweep_tables import cell_table, load_sweep, paired_difference, scaling_difference
+from chrl.analysis.sweep_tables import (BETTER_DIRECTIONS, cell_table, label_paired, label_scaling, load_sweep,
+                                        paired_difference, scaling_difference)
 
 REPO = Path(__file__).resolve().parents[1]
 OUTPUT_FILES = ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv", "sweep_scaling.csv")
@@ -52,11 +55,10 @@ def _metric_roles(rule: dict) -> list[tuple[str, str]]:
 
 
 def _verdict(row: pd.Series, rule: dict, primary: bool) -> str:
-    """Effektgröße; das Urteil (Effekt ja/nein) nur für die primäre Kennzahl, die Begleiter haben keins."""
+    """Effektgröße und Effekt (ja/nein, nach dem Intervall der Regel); bei den Begleitern ausdrücklich als beschreibend."""
     size = "g = n/a" if pd.isna(row["hedges_g"]) else f"g = {row['hedges_g']:.2f}"
-    if not primary:
-        return size
-    return f"{size}, Effekt: {'ja' if row['effect'] else 'nein'} ({rule['effect_interval']}-Intervall)"
+    note = f"{rule['effect_interval']}-Intervall" + ("" if primary else ", beschreibend")
+    return f"{size}, Effekt: {'ja' if row['effect'] else 'nein'} ({note})"
 
 
 def _print_scaling(scaling: pd.DataFrame, rule: dict) -> None:
@@ -66,16 +68,18 @@ def _print_scaling(scaling: pd.DataFrame, rule: dict) -> None:
         for metric, label in _metric_roles(rule):
             row = scaling[(scaling["pair"] == pair["name"]) & (scaling["metric"] == metric)].iloc[0]
             head = f"{pair['name']} {metric} ({label}):"
+            reading = f"Deutung: {row['reading']}"
             if row["n_pairs"] == 0:
-                print(f"  {head} keine Paare" if label == "primär" else f"    {head} keine Paare")
+                print(f"  {head} {reading}" if label == "primär" else f"    {head} {reading}")
             elif label == "primär":
                 print(f"  {head} Differenz in a (B={a['budget']:g} T={a['episode_len']}) {row['mean_diff_a']:+.2f}"
                       f" | Differenz in b (B={b['budget']:g} T={b['episode_len']}) {row['mean_diff_b']:+.2f}"
                       f" | Differenz der Differenzen {row['mean_dod']:+.2f}{_intervals(row)}, {_verdict(row, rule, True)}"
-                      f" ({row['n_pairs']} Paare{', unvollständig' if row['incomplete'] else ''})")
+                      f" ({row['n_pairs']} Paare{', unvollständig' if row['incomplete'] else ''}) | {reading}")
             else:
                 print(f"    {head} Differenz in a {row['mean_diff_a']:+.2f} | Differenz in b {row['mean_diff_b']:+.2f}"
-                      f" | Differenz der Differenzen {row['mean_dod']:+.2f}")
+                      f" | Differenz der Differenzen {row['mean_dod']:+.2f}"
+                      f" | Effekt: {'ja' if row['effect'] else 'nein'} (beschreibend) | {reading}")
 
 
 def _print_summary(runs: pd.DataFrame, cells: pd.DataFrame, paired: pd.DataFrame, scaling: pd.DataFrame, rule: dict) -> None:
@@ -94,14 +98,16 @@ def _print_summary(runs: pd.DataFrame, cells: pd.DataFrame, paired: pd.DataFrame
     rq1 = rule["rq1_cell"]
     select = lambda table: (table["budget"] == rq1["budget"]) & (table["episode_len"] == rq1["episode_len"])
     print(f"RQ1, Zelle B={rq1['budget']:g} T={rq1['episode_len']}:")
-    # die primäre Kennzahl zuerst und mit Urteil; die Sicherheitsbegleiter danach (weitere Kennzahlen entfallen hier)
+    # die primäre Kennzahl zuerst; die Sicherheitsbegleiter danach, mit Effekt, aber als beschreibend (weitere Kennzahlen
+    # entfallen hier)
     for metric, label in _metric_roles(rule):
         parts = [f"{system} {_format(cells[select(cells) & (cells['system'] == system) & (cells['metric'] == metric)].iloc[0])}"
                  for system in ("hiro_baseline", "chrl")]
         diff = paired[select(paired) & (paired["metric"] == metric)].iloc[0]
-        change = ("keine Paare" if diff["n_pairs"] == 0
-                  else f"CHRL minus Baseline {diff['mean_diff']:+.2f}{_intervals(diff)}, {_verdict(diff, rule, label == 'primär')}")
-        print(f"  {metric} ({label}): {parts[0]} | {parts[1]} | {change} ({diff['n_pairs']} Paare)")
+        change = ("" if diff["n_pairs"] == 0 else
+                  f" | CHRL minus Baseline {diff['mean_diff']:+.2f}{_intervals(diff)}, {_verdict(diff, rule, label == 'primär')}"
+                  f" ({diff['n_pairs']} Paare)")
+        print(f"  {metric} ({label}): {parts[0]} | {parts[1]}{change} | Deutung: {diff['reading']}")
     _print_scaling(scaling, rule)
 
 
@@ -119,6 +125,18 @@ def _check_rule_cells(rule: dict, matrix: dict) -> None:
              if (float(cell["budget"]), int(cell["episode_len"])) not in cells]
     if wrong:
         raise ValueError(f"Zellen der Regel stehen nicht in der Matrix: {'; '.join(wrong)}")
+
+
+def _check_rule_better(rule: dict) -> None:
+    """`better` ordnet jeder Kennzahl aus `metrics` genau eine Richtung (`higher` oder `lower`) zu: die Schlüssel sind genau
+    die `metrics`, die Werte nur `higher` oder `lower`."""
+    better, metrics = rule.get("better"), rule["metrics"]
+    if not isinstance(better, dict):
+        raise ValueError(f"better fehlt oder ist keine Zuordnung Kennzahl -> {'/'.join(BETTER_DIRECTIONS)}: {better!r}")
+    if set(better) != set(metrics):
+        raise ValueError(f"better: Schlüssel {sorted(better)} sind nicht genau die metrics {sorted(metrics)}")
+    if wrong := {metric: value for metric, value in better.items() if value not in BETTER_DIRECTIONS}:
+        raise ValueError(f"better: nur {' oder '.join(BETTER_DIRECTIONS)} erlaubt, gefunden {wrong}")
 
 
 def _check_rule_roles(rule: dict, matrix: dict) -> None:
@@ -151,6 +169,7 @@ def summarize(args: argparse.Namespace) -> int:
     matrix = yaml.safe_load(args.matrix.read_text(encoding="utf-8"))
     _check_rule_cells(rule, matrix)  # vor jeder Rechnung: sonst bricht die Ausgabe erst nach dem Schreiben ab
     _check_rule_roles(rule, matrix)
+    _check_rule_better(rule)
     if not args.runs_dir.is_dir():
         raise FileNotFoundError(f"{args.runs_dir} ist kein Ordner")
     runs = load_sweep(args.runs_dir, matrix, rule)
@@ -160,6 +179,7 @@ def summarize(args: argparse.Namespace) -> int:
     paired = pd.concat([paired_difference(runs, metric, rule) for metric in rule["metrics"]], ignore_index=True)
     scaling = pd.concat([scaling_difference(runs, metric, rule) for metric in rule["metrics"]], ignore_index=True)
     scaling["primary"] = scaling["metric"] == rule["primary_metric"]
+    paired, scaling = label_paired(paired, rule), label_scaling(scaling, rule)  # Spalten role und reading am Ende
     args.out_dir.mkdir(parents=True, exist_ok=True)
     runs.to_csv(args.out_dir / "sweep_runs.csv", index=False)
     cells.to_csv(args.out_dir / "sweep_cells.csv", index=False)

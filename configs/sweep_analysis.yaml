@@ -3,6 +3,7 @@
 metrics: [ret, cost, satisfaction_rate]   # ret = mean_return, cost = mean_cost der deterministischen Bewertung
 primary_metric: ret                          # RQ1: das Urteil gilt für diese Kennzahl in rq1_cell (muss in metrics stehen)
 safety_metrics: [cost, satisfaction_rate]    # Begleiter: berichtet, ohne eigenes Urteil (mehr Return bei mehr Kosten ist in Safe-RL nicht besser); Teilmenge von metrics, ohne primary_metric
+better: {ret: higher, cost: lower, satisfaction_rate: higher}   # legt fest, in welche Richtung die Differenz CHRL minus Baseline als Vorteil für CHRL zu lesen ist (nur für die Deutung des Effekts); Schlüssel genau die metrics
 alpha: 0.05                   # Bootstrap-Intervall 95 %
 n_boot: 10000
 bootstrap_seed: 0             # macht die Intervalle reproduzierbar

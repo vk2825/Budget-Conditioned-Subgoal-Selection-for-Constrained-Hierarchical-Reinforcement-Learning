@@ -53,6 +53,9 @@ SCALING_COLUMNS = ["pair", "metric", "budget_a", "episode_len_a", "budget_b", "e
                    "mean_dod", "ci_low", "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete",
                    "effect", "direction"]
 EFFECT_INTERVALS = ("t", "bootstrap")  # erlaubte Werte von effect_interval in der Regel
+BETTER_DIRECTIONS = ("higher", "lower")  # erlaubte Werte von better in der Regel
+READING_KINDS = ("paired", "scaling")
+ROLE_PRIMARY, ROLE_COMPANION, ROLE_DESCRIPTIVE = "primär", "Begleiter", "beschreibend"
 
 
 def csv_fingerprint(data: bytes) -> tuple[int, str]:
@@ -366,3 +369,70 @@ def scaling_difference(df: pd.DataFrame, metric: str, rule: dict) -> pd.DataFram
                      "mean_diff_b": _mean_or_nan(diff_b), "mean_dod": _mean_or_nan(dod),
                      **_difference_statistics(dod, rule)})
     return pd.DataFrame(rows, columns=SCALING_COLUMNS)
+
+
+def reading(kind: str, mean_value: float, effect: bool, incomplete: bool, n_pairs: int, better: str, min_seeds: int) -> str:
+    """Deutung einer Zeile von `sweep_paired.csv` (`kind` = `paired`) oder `sweep_scaling.csv` (`kind` = `scaling`) in Worten.
+
+    `mean_value` ist das Mittel der Differenz (`mean_diff` bzw. `mean_dod`), `better` die Richtung, in der die Kennzahl für
+    CHRL ein Vorteil ist (`higher` oder `lower`, `rule["better"]`). Der Vorteil ist die Differenz in diese Richtung gelesen:
+    `mean_value` bei `higher`, `-mean_value` bei `lower`. Geprüft wird in dieser Reihenfolge: keine Paare, unvollständig,
+    kein Effekt (oder Mittel NaN), dann das Vorzeichen des Vorteils. Bei `scaling` ist der Vorteil die Differenz der
+    Differenzen (Zelle b minus Zelle a), die Deutung vergleicht also den CHRL-Vorteil der beiden Zellen.
+    """
+    if kind not in READING_KINDS:
+        raise ValueError(f"kind muss paired oder scaling sein: {kind!r}")
+    if better not in BETTER_DIRECTIONS:
+        raise ValueError(f"better muss higher oder lower sein: {better!r}")
+    if n_pairs == 0:
+        return "keine Paare"
+    if incomplete:
+        return f"unvollständig ({n_pairs} Paare, verlangt {min_seeds}): keine Aussage"
+    if not effect or math.isnan(mean_value):
+        return "kein nachweisbarer Unterschied"
+    advantage = mean_value if better == "higher" else -mean_value
+    if kind == "paired":
+        return "CHRL besser als Baseline" if advantage > 0 else "CHRL schlechter als Baseline"
+    return ("CHRL-Vorteil in Zelle b größer als in Zelle a" if advantage > 0
+            else "CHRL-Vorteil in Zelle b kleiner als in Zelle a")
+
+
+def _role(metric: str, rule: dict, in_rq1_cell: bool = True) -> str:
+    """`primär` für `primary_metric`, `Begleiter` für `safety_metrics`, jeweils nur in der Zelle von RQ1 bzw. in der
+    Skalierung (`in_rq1_cell`); alles andere ist `beschreibend`."""
+    if in_rq1_cell and metric == rule["primary_metric"]:
+        return ROLE_PRIMARY
+    if in_rq1_cell and metric in rule["safety_metrics"]:
+        return ROLE_COMPANION
+    return ROLE_DESCRIPTIVE
+
+
+def paired_role(metric: str, budget: float, episode_len: int, rule: dict) -> str:
+    """Rolle einer Zeile von `sweep_paired.csv`: die Rollen der Regel gelten nur in `rq1_cell`, jede andere Zelle ist
+    beschreibend."""
+    rq1 = rule["rq1_cell"]
+    return _role(metric, rule, float(budget) == float(rq1["budget"]) and int(episode_len) == int(rq1["episode_len"]))
+
+
+def scaling_role(metric: str, rule: dict) -> str:
+    """Rolle einer Zeile von `sweep_scaling.csv`: `primär` für `primary_metric`, `Begleiter` für `safety_metrics`, eine
+    andere Kennzahl ist beschreibend."""
+    return _role(metric, rule)
+
+
+def _label(table: pd.DataFrame, kind: str, mean_column: str, roles: list[str], rule: dict) -> pd.DataFrame:
+    readings = [reading(kind, row[mean_column], bool(row["effect"]), bool(row["incomplete"]), int(row["n_pairs"]),
+                        rule["better"][row["metric"]], rule["min_seeds"]) for _, row in table.iterrows()]
+    return table.assign(role=roles, reading=readings)
+
+
+def label_paired(paired: pd.DataFrame, rule: dict) -> pd.DataFrame:
+    """Kopie der Tabelle von `paired_difference` mit den Spalten `role` und `reading` am Ende."""
+    roles = [paired_role(row["metric"], row["budget"], row["episode_len"], rule) for _, row in paired.iterrows()]
+    return _label(paired, "paired", "mean_diff", roles, rule)
+
+
+def label_scaling(scaling: pd.DataFrame, rule: dict) -> pd.DataFrame:
+    """Kopie der Tabelle von `scaling_difference` mit den Spalten `role` und `reading` am Ende (nach `primary`, falls
+    vorhanden)."""
+    return _label(scaling, "scaling", "mean_dod", [scaling_role(metric, rule) for metric in scaling["metric"]], rule)

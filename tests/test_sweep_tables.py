@@ -14,8 +14,9 @@ import yaml
 from scipy.stats import t as student_t
 
 from chrl.analysis.metrics import bootstrap_ci
-from chrl.analysis.sweep_tables import (SCALING_COLUMNS, cell_table, effect_sizes, load_sweep, paired_difference,
-                                        scaling_difference)
+from chrl.analysis.sweep_tables import (PAIRED_COLUMNS, SCALING_COLUMNS, cell_table, effect_sizes, label_paired,
+                                        label_scaling, load_sweep, paired_difference, paired_role, reading,
+                                        scaling_difference, scaling_role)
 from chrl.launch.matrix import expand_matrix
 
 REPO = Path(__file__).resolve().parents[1]
@@ -121,6 +122,7 @@ def test_committed_rule_has_the_registered_values():
         "min_seeds": 5, "effect_interval": "t", "n_episodes": 100, "seed_base": 1_000_000, "steps": 2_500_000,
         "eval_version": 1, "k": 25, "goal_scale": 0.75, "env_id": "SafetyPointGoal1-v0",
         "primary_metric": "ret", "safety_metrics": ["cost", "satisfaction_rate"],
+        "better": {"ret": "higher", "cost": "lower", "satisfaction_rate": "higher"},
         "scaling_pairs": [
             {"name": "budget_10_vs_50", "a": {"budget": 10, "episode_len": 1000}, "b": {"budget": 50, "episode_len": 1000}},
             {"name": "length_500_vs_2000", "a": {"budget": 25, "episode_len": 500},
@@ -960,7 +962,7 @@ def test_the_script_writes_the_scaling_table_with_the_registered_columns_and_the
     process, out = _run(tmp_path, runs)
     assert process.returncode == 0, process.stdout + process.stderr
     scaling = pd.read_csv(out / "sweep_scaling.csv")
-    assert list(scaling.columns) == SCALING_COLUMNS + ["primary"]
+    assert list(scaling.columns) == SCALING_COLUMNS + ["primary", "role", "reading"]
     assert len(scaling) == 2 * 3 and scaling["pair"].tolist().count("budget_10_vs_50") == 3
     assert scaling["primary"].tolist() == [m == "ret" for m in scaling["metric"]] and scaling["primary"].sum() == 2
     budget = scaling[(scaling["pair"] == "budget_10_vs_50") & (scaling["metric"] == "ret")].iloc[0]
@@ -999,7 +1001,10 @@ def test_the_summary_prints_the_scaling_block_with_a_verdict_only_for_the_primar
         assert part in primary[0], (part, primary[0])
     assert any(line.startswith("length_500_vs_2000") and "ret (primär)" in line for line in block)
     companions = [line for line in block if "(Begleiter)" in line]
-    assert len(companions) == 4 and all("Effekt" not in line and "Differenz der Differenzen" in line for line in companions)
+    # Begleiter zeigen den Effekt jetzt, aber ausdrücklich als beschreibend; das Urteil (t-Intervall) steht nur bei der primären
+    assert len(companions) == 4 and all("Effekt: " in line and "(beschreibend)" in line and "(t-Intervall" not in line
+                                        and "Differenz der Differenzen" in line for line in companions)
+    assert "(t-Intervall)" in primary[0]
 
 
 @pytest.mark.parametrize("key,value,message", [
@@ -1078,3 +1083,229 @@ def test_an_incomplete_primary_scaling_row_alone_gives_exit_code_one_unless_allo
     paired = pd.read_csv(tmp_path / "out" / "sweep_paired.csv")
     assert not cells["incomplete"].any() and not paired["incomplete"].any()  # sonst wäre der Test wertlos
     assert module.summarize(args(True)) == 0
+
+
+# ---------- Rolle und Deutung des Effekts ----------
+
+def test_the_committed_rule_names_a_direction_for_exactly_the_metrics():
+    better = COMMITTED_RULE["better"]
+    assert set(better) == set(COMMITTED_RULE["metrics"]) and set(better.values()) <= {"higher", "lower"}
+    assert better == {"ret": "higher", "cost": "lower", "satisfaction_rate": "higher"}
+
+
+@pytest.mark.parametrize("better,mean,expected", [
+    ("higher", 2.0, "CHRL besser als Baseline"), ("higher", -2.0, "CHRL schlechter als Baseline"),
+    ("lower", -2.0, "CHRL besser als Baseline"), ("lower", 2.0, "CHRL schlechter als Baseline"),
+])
+def test_reading_of_a_paired_difference_follows_the_direction_of_better(better, mean, expected):
+    assert reading("paired", mean, True, False, 10, better, 5) == expected
+
+
+@pytest.mark.parametrize("better,mean,expected", [
+    ("higher", 2.0, "CHRL-Vorteil in Zelle b größer als in Zelle a"),
+    ("higher", -2.0, "CHRL-Vorteil in Zelle b kleiner als in Zelle a"),
+    ("lower", -2.0, "CHRL-Vorteil in Zelle b größer als in Zelle a"),
+    ("lower", 2.0, "CHRL-Vorteil in Zelle b kleiner als in Zelle a"),
+])
+def test_reading_of_a_scaling_difference_follows_the_direction_of_better(better, mean, expected):
+    assert reading("scaling", mean, True, False, 10, better, 5) == expected
+
+
+@pytest.mark.parametrize("kind", ["paired", "scaling"])
+@pytest.mark.parametrize("better", ["higher", "lower"])
+def test_reading_without_an_effect_is_no_demonstrable_difference_whatever_the_sign(kind, better):
+    for mean in (3.0, -3.0, 0.0, math.nan):
+        assert reading(kind, mean, False, False, 10, better, 5) == "kein nachweisbarer Unterschied"
+    # auch ein (widersprüchliches) effect=True mit NaN als Mittel ist keine Aussage über eine Richtung
+    assert reading(kind, math.nan, True, False, 10, better, 5) == "kein nachweisbarer Unterschied"
+
+
+@pytest.mark.parametrize("kind", ["paired", "scaling"])
+def test_reading_checks_no_pairs_before_incomplete_before_effect(kind):
+    assert reading(kind, math.nan, False, True, 0, "higher", 5) == "keine Paare"
+    assert reading(kind, 3.0, True, True, 0, "higher", 5) == "keine Paare"  # keine Paare vor unvollständig
+    assert reading(kind, 3.0, True, True, 3, "higher", 5) == "unvollständig (3 Paare, verlangt 5): keine Aussage"
+    assert reading(kind, 3.0, False, True, 4, "lower", 7) == "unvollständig (4 Paare, verlangt 7): keine Aussage"
+    assert reading(kind, 3.0, False, False, 5, "higher", 5) == "kein nachweisbarer Unterschied"
+
+
+def test_reading_rejects_an_unknown_kind_and_an_unknown_direction():
+    with pytest.raises(ValueError):
+        reading("cells", 1.0, True, False, 10, "higher", 5)
+    with pytest.raises(ValueError):
+        reading("paired", 1.0, True, False, 10, "bigger", 5)
+
+
+def test_roles_of_the_committed_rule_in_the_rq1_cell_and_elsewhere():
+    rq1 = COMMITTED_RULE["rq1_cell"]
+    roles = {metric: paired_role(metric, rq1["budget"], rq1["episode_len"], COMMITTED_RULE)
+             for metric in COMMITTED_RULE["metrics"]}
+    assert roles == {"ret": "primär", "cost": "Begleiter", "satisfaction_rate": "Begleiter"}
+    assert paired_role("ret", 25.0, 1000, COMMITTED_RULE) == "primär"  # Budget als Gleitkommazahl wie in der Tabelle
+    for budget, episode_len in ((10.0, 1000), (50.0, 1000), (25.0, 500), (25.0, 2000)):
+        assert [paired_role(m, budget, episode_len, COMMITTED_RULE) for m in COMMITTED_RULE["metrics"]] == ["beschreibend"] * 3
+    assert scaling_role("ret", COMMITTED_RULE) == "primär"
+    assert scaling_role("cost", COMMITTED_RULE) == scaling_role("satisfaction_rate", COMMITTED_RULE) == "Begleiter"
+    assert scaling_role("irgendwas", COMMITTED_RULE) == "beschreibend"
+
+
+def _label_rule(**over):
+    return {**RULE, "better": {"ret": "higher", "cost": "lower", "satisfaction_rate": "higher"}, **over}
+
+
+def test_label_paired_adds_role_and_reading_at_the_end_and_keeps_the_numbers():
+    rows = (_cell_rows([5.0, 5.0, 5.0, 5.0, 5.0], [6.0, 7.0, 8.0, 6.5, 7.5])
+            + _cell_rows([5.0, 5.0, 5.0, 5.0, 5.0], [6.0, 7.0, 8.0, 6.5, 7.5], cell=(10.0, 1000)))
+    rule = _label_rule()
+    table = pd.concat([paired_difference(_frame(rows), metric, rule) for metric in rule["metrics"]], ignore_index=True)
+    labelled = label_paired(table, rule)
+    assert list(labelled.columns) == PAIRED_COLUMNS + ["role", "reading"]
+    assert list(table.columns) == PAIRED_COLUMNS  # die Eingabe bleibt unverändert
+    assert labelled[PAIRED_COLUMNS].equals(table)
+
+    def row(metric, budget):
+        return labelled[(labelled["metric"] == metric) & (labelled["budget"] == budget)].iloc[0]
+
+    # _frame setzt cost = 2 * ret: höhere Kosten bei CHRL sind ein Nachteil
+    assert (row("ret", 25.0)["role"], row("ret", 25.0)["reading"]) == ("primär", "CHRL besser als Baseline")
+    assert (row("cost", 25.0)["role"], row("cost", 25.0)["reading"]) == ("Begleiter", "CHRL schlechter als Baseline")
+    assert (row("ret", 10.0)["role"], row("ret", 10.0)["reading"]) == ("beschreibend", "CHRL besser als Baseline")
+    # satisfaction_rate ist in _frame konstant 0,5: Differenz 0, kein Effekt
+    assert row("satisfaction_rate", 25.0)["reading"] == "kein nachweisbarer Unterschied"
+
+
+def test_label_paired_marks_missing_and_incomplete_cells():
+    rule = _label_rule()
+    table = paired_difference(_frame(_cell_rows([5.0, 5.0, 5.0], [6.0, 7.0, 8.0])), "ret", rule)
+    assert label_paired(table, rule).iloc[0]["reading"] == "unvollständig (3 Paare, verlangt 5): keine Aussage"
+    empty = paired_difference(_frame(_cell_rows([5.0] * 5, [6.0] * 5, statuses_chrl=["missing"] * 5)), "ret", rule)
+    assert label_paired(empty, rule).iloc[0]["reading"] == "keine Paare"
+
+
+def test_label_scaling_adds_role_and_reading_after_the_primary_flag_and_reads_the_direction():
+    rule = _label_rule(scaling_pairs=[PAIR])
+    # dod > 0 mit Effekt (siehe DOD); im _frame ist cost = 2 * ret, die Differenz der Kosten wächst also ebenfalls
+    frame = _frame(_scaling_rows())
+    table = pd.concat([scaling_difference(frame, metric, rule) for metric in rule["metrics"]], ignore_index=True)
+    table["primary"] = table["metric"] == rule["primary_metric"]
+    labelled = label_scaling(table, rule)
+    assert list(labelled.columns) == SCALING_COLUMNS + ["primary", "role", "reading"]
+    by_metric = labelled.set_index("metric")
+    assert by_metric.loc["ret", "role"] == "primär" and by_metric.loc["cost", "role"] == "Begleiter"
+    assert by_metric.loc["ret", "reading"] == "CHRL-Vorteil in Zelle b größer als in Zelle a"  # ret: mehr ist besser, dod > 0
+    assert by_metric.loc["cost", "reading"] == "CHRL-Vorteil in Zelle b kleiner als in Zelle a"  # cost: weniger ist besser
+    assert by_metric.loc["satisfaction_rate", "reading"] == "kein nachweisbarer Unterschied"
+
+
+# ---------- Rolle und Deutung im Skript ----------
+
+def _directional_values(spec):
+    """CHRL: Return niedriger, Kosten niedriger, Erfüllungsrate höher, jeweils mit klarem Effekt (Differenz 1 bis 5)."""
+    step = spec.seed % 5 + 1
+    if spec.system != "chrl":
+        return {"ret": 8.0, "cost": 20.0, "sat": 0.5}
+    return {"ret": 8.0 - step, "cost": 20.0 - step, "sat": 0.5 + 0.01 * step}
+
+
+def test_the_script_writes_role_and_reading_columns_at_the_end_of_both_tables(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs, _directional_values)
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    paired = pd.read_csv(out / "sweep_paired.csv")
+    scaling = pd.read_csv(out / "sweep_scaling.csv")
+    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading"]
+    assert list(scaling.columns) == SCALING_COLUMNS + ["primary", "role", "reading"]
+    rq1 = paired[(paired["budget"] == 25.0) & (paired["episode_len"] == 1000)].set_index("metric")
+    assert rq1.loc["ret", "role"] == "primär" and rq1.loc["ret", "reading"] == "CHRL schlechter als Baseline"
+    assert rq1.loc["cost", "role"] == "Begleiter" and rq1.loc["cost", "reading"] == "CHRL besser als Baseline"
+    assert rq1.loc["satisfaction_rate", "reading"] == "CHRL besser als Baseline"
+    other = paired[(paired["budget"] == 10.0) & (paired["episode_len"] == 1000)]
+    assert (other["role"] == "beschreibend").all()
+    assert other.set_index("metric").loc["cost", "reading"] == "CHRL besser als Baseline"
+    assert scaling["role"].tolist() == ["primär" if m == "ret" else "Begleiter" for m in scaling["metric"]]
+    # alle Zellen haben dieselbe Differenz: kein Unterschied der Differenzen
+    assert (scaling["reading"] == "kein nachweisbarer Unterschied").all()
+    assert not paired["reading"].isna().any() and not scaling["reading"].isna().any()
+
+
+def test_the_script_reads_the_scaling_direction_per_metric(tmp_path):
+    runs = tmp_path / "runs"
+
+    def values(spec):  # bei B = 50 wächst der Abstand zur Baseline: Return höher, Kosten höher (für Kosten ein Nachteil)
+        if spec.system != "chrl":
+            return {"ret": 8.0, "cost": 20.0}
+        wide = spec.budget == 50.0
+        return {"ret": 8.0 + spec.seed % 5 + 1 + (spec.seed % 5 if wide else 0),
+                "cost": 20.0 + (spec.seed % 5 if wide else 0)}
+
+    _write_all(runs, values)
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    scaling = pd.read_csv(out / "sweep_scaling.csv").set_index(["pair", "metric"])
+    assert scaling.loc[("budget_10_vs_50", "ret"), "reading"] == "CHRL-Vorteil in Zelle b größer als in Zelle a"
+    assert scaling.loc[("budget_10_vs_50", "cost"), "reading"] == "CHRL-Vorteil in Zelle b kleiner als in Zelle a"
+    assert scaling.loc[("budget_10_vs_50", "satisfaction_rate"), "reading"] == "kein nachweisbarer Unterschied"
+
+
+def test_the_summary_prints_a_reading_in_both_blocks_and_marks_the_companions_as_descriptive(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs, _directional_values)
+    process, _ = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    lines = [line.strip() for line in process.stdout.splitlines()]
+    start_rq1 = next(i for i, line in enumerate(lines) if line.startswith("RQ1"))
+    start_rq2 = next(i for i, line in enumerate(lines) if line.startswith("RQ2"))
+    rq1, rq2 = lines[start_rq1 + 1:start_rq2], lines[start_rq2 + 1:]
+    ret = next(line for line in rq1 if line.startswith("ret (primär)"))
+    assert "Effekt: ja (t-Intervall)" in ret and "beschreibend" not in ret
+    assert ret.endswith("Deutung: CHRL schlechter als Baseline")
+    for name in ("cost", "satisfaction_rate"):
+        companion = next(line for line in rq1 if line.startswith(f"{name} (Begleiter)"))
+        assert "Effekt: ja (t-Intervall, beschreibend)" in companion
+        assert companion.endswith("Deutung: CHRL besser als Baseline")
+    scaling_lines = [line for line in rq2 if "(primär)" in line or "(Begleiter)" in line]
+    assert len(scaling_lines) == 6 and all("Deutung: " in line for line in scaling_lines)
+    for line in scaling_lines:
+        if "(Begleiter)" in line:
+            assert "Effekt: nein (beschreibend)" in line
+        else:
+            assert "Effekt: nein (t-Intervall)" in line
+        assert line.endswith("Deutung: kein nachweisbarer Unterschied")
+
+
+def test_the_summary_prints_the_reading_of_missing_pairs(tmp_path):
+    runs = tmp_path / "runs"
+    skipped = {s.run_id for s in expand_matrix(MATRIX) if s.system == "chrl" and s.budget == 25.0 and s.episode_len == 1000}
+    _write_all(runs, skip=skipped)
+    process, _ = _run(tmp_path, runs, "--allow-incomplete")
+    assert process.returncode == 0, process.stdout + process.stderr
+    line = next(line.strip() for line in process.stdout.splitlines() if line.strip().startswith("ret (primär)"))
+    assert line.endswith("Deutung: keine Paare")
+
+
+@pytest.mark.parametrize("better", [
+    {"ret": "higher", "cost": "lower"},                                                   # satisfaction_rate fehlt
+    {"ret": "higher", "cost": "lower", "satisfaction_rate": "bigger"},                    # kein erlaubter Wert
+    {"ret": "higher", "cost": "lower", "satisfaction_rate": "higher", "extra": "lower"},  # Schlüssel ohne Kennzahl
+    ["higher", "lower", "higher"],                                                        # keine Zuordnung
+])
+def test_a_wrong_better_in_the_rule_aborts_before_writing(tmp_path, better):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(yaml.safe_dump({**RULE, "better": better}), encoding="utf-8")
+    process, out = _run(tmp_path, runs, rule=rule)
+    assert process.returncode == 2 and "Traceback" in process.stderr and "better" in process.stderr
+    assert not any((out / name).exists() for name in OUTPUTS)
+    assert "Läufe:" not in process.stdout
+
+
+def test_a_rule_without_better_aborts_before_writing(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(yaml.safe_dump({key: value for key, value in RULE.items() if key != "better"}), encoding="utf-8")
+    process, out = _run(tmp_path, runs, rule=rule)
+    assert process.returncode == 2 and "better" in process.stderr
+    assert not any((out / name).exists() for name in OUTPUTS)
