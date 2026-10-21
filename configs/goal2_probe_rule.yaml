@@ -1,0 +1,29 @@
+# Vorab festgelegte Regel der Goal2-Diagnose (Baseline in SafetyPointGoal2-v0, k in {10, 25, 50}, 3 Seeds, 1 Mio Schritte).
+# Gleiches Verfahren wie configs/k_probe_rule.yaml (Auswertung: scripts/evaluate_k_probe.py), mit Seeds 100 bis 102, eigenem
+# Ordnerpräfix, der Umgebung als Prüfwert und einer Lernschwelle für den mittleren Return.
+#
+# Stufenfolge:
+#   Stufe 1: so wie hier (1 Mio Schritte).
+#   Stufe 2: ist kein k zulässig, läuft die Diagnose mit `steps: 2500000` und sonst gleicher Regel
+#            (neue Datei, neues Verzeichnis `goal2_probe25_k<k>`).
+#   Ist auch dann kein k zulässig, entscheidet Vanessa über weitere Schritte, es wird nicht weiter abgestimmt.
+#
+# Die Schwelle `min_return` ist an einer Zufallspolitik kalibriert (30 Episoden, T 1000, Reset-Seeds ab 10000, gemessen
+# 2026-10-21: Return Goal1 0,05 +- 0,68, Goal2 -0,02 +- 0,64 je Episode), nicht an Ergebnissen der Goal2-Läufe. Zum Vergleich
+# Goal1, k 25, 1 Mio Schritte: 5,80. Abgestimmt wird auf die Lernbarkeit der Baseline, nicht auf einen Effekt von CHRL.
+budget: 25.0
+cost_tolerance: 2.5           # Endkosten (Mittel des letzten Fünftels) dürfen budget + tolerance nicht überschreiten
+min_seeds_feasible: 2         # so viele der 3 Seeds müssen das Constraint erfüllen, sonst ist dieses k nicht zulässig
+tie_margin_std: 1.0           # liegt der mittlere Return eines zulässigen k höchstens eine Seed-Streuung unter dem besten, gilt das als Gleichstand
+tie_break: larger_k           # bei Gleichstand das größere k
+min_return: 1.0               # ein k ist nur zulässig, wenn der mittlere Return über seine gültigen Läufe mindestens so hoch ist
+
+system: hiro_baseline         # nur die Baseline, kein CHRL
+ks: [10, 25, 50]
+seeds: 3
+seed_ids: [100, 101, 102]     # getrennt von den Sweep-Seeds 0 bis 9
+steps: 1000000                # Läufe mit weniger Schritten zählen nicht
+episode_len: 1000
+goal_scale_per_step: 0.03     # goal_scale = 0,03 m je Schritt mal k
+runs_prefix: goal2_probe_k    # Ordner je k: <runs-root>/goal2_probe_k<k>
+env_id: SafetyPointGoal2-v0   # Läufe aus einer anderen Umgebung zählen nicht

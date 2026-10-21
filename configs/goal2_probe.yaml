@@ -1,0 +1,7 @@
+# Diagnose der Baseline in SafetyPointGoal2-v0 (Regel: goal2_probe_rule.yaml): k in {10, 25, 50} über je eine eigene
+# Hierarchie-Konfiguration (hiro_k10/k25/k50.yaml über --hiro-config, je eigener --runs-dir goal2_probe_k<k>),
+# Basis configs/base_goal2.yaml über --base-config. Die Seeds sind von den Sweep-Seeds (0 bis 9) getrennt.
+systems: [hiro_baseline]
+cells:
+  - {budget: 25, episode_len: 1000}
+seeds: [100, 101, 102]

@@ -1,0 +1,10 @@
+# Basis für die Goal2-Erweiterung: wie base.yaml, nur die Umgebung ist SafetyPointGoal2-v0.
+env_id: SafetyPointGoal2-v0
+budget: 25
+episode_len: 1000
+device: cpu
+torch_threads: 1
+wandb:
+  enabled: true
+  entity: vk2825-hsu
+  project: bachelor
