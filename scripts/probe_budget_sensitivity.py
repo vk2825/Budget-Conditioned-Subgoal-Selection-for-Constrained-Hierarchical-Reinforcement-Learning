@@ -1,0 +1,223 @@
+"""Eingriffsanalyse der Budget-Eingabe: Wie verschiebt sich das Subziel von CHRL, wenn nur `b_t/B` verändert wird?
+
+Je Lauf (nur mit Budget-Eingabe, die Baseline nur mit `--include-baseline` als Kontrolle) werden die deterministischen
+Trajektorien der Bewertung gefahren und an jeder High-Level-Entscheidung zusätzlich die Subziele bei den Fraktionen der
+Regel (`configs/budget_sensitivity_rule.yaml`) abgefragt (siehe `chrl.eval.budget_probe`). In die Laufordner wird nichts
+geschrieben: je Lauf entsteht `<out-dir>/<run_id>.json`, ein vorhandenes passendes Ergebnis (gleiche Regelwerte, gleiches
+Modell) wird übersprungen, `--force` rechnet neu. Am Ende entstehen aus allen passenden Ergebnissen im `--out-dir`
+`budget_probe_runs.csv` (eine Zeile je Lauf) und `budget_probe_cells.csv` (je System und Zelle Mittel über die Seeds mit
+t-Intervall) sowie eine Übersicht auf stdout, die Hauptzelle zuerst.
+
+Exit-Code 0: vollständig. Exit-Code 1: mindestens ein Lauf fehlgeschlagen (die übrigen werden trotzdem berechnet und in die
+Tabellen aufgenommen). Exit-Code 2: Abbruch (Regel oder Argumente unlesbar), es wird nichts geschrieben.
+"""
+import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
+import argparse
+import json
+import math
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import pandas as pd
+import yaml
+
+from chrl.analysis.hierarchy_checks import open_env
+from chrl.analysis.sweep_tables import t_interval
+from chrl.envs.sim_access import get_hazards
+from chrl.eval.budget_probe import (
+    PROBE_VERSION, _check_fractions, load_run_agent, probe_budget_input, read_run, summarize_probe)
+
+DEFAULT_RULE = Path(__file__).resolve().parents[1] / "configs" / "budget_sensitivity_rule.yaml"
+RUNS_TABLE = "budget_probe_runs.csv"
+CELLS_TABLE = "budget_probe_cells.csv"
+METRICS = ("shift_m", "shift_rel", "delta_clear", "frac_positive")
+# Diese Werte müssen zwischen Regel und gespeichertem Ergebnis übereinstimmen, sonst wird es nicht wiederverwendet.
+_RULE_KEYS = ("fractions", "reference_fraction", "low_fraction", "n_episodes", "seed_base")
+
+
+def load_rule(path: Path) -> dict:
+    """Regel lesen und prüfen; jeder Fehler ist ein `ValueError`, `OSError` oder `yaml.YAMLError` (Abbruch mit Exit-Code 2)."""
+    rule = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(rule, dict):
+        raise ValueError(f"{path} enthält keine Zuordnung")
+    for key in (*_RULE_KEYS, "alpha"):
+        if key not in rule:
+            raise ValueError(f"{path} nennt {key} nicht")
+    fractions = _check_fractions(rule["fractions"])
+    for key in ("reference_fraction", "low_fraction"):
+        if not any(math.isclose(float(rule[key]), f) for f in fractions):
+            raise ValueError(f"{key} {rule[key]!r} steht nicht in fractions {fractions}")
+    for key in ("n_episodes", "seed_base"):
+        if isinstance(rule[key], bool) or not isinstance(rule[key], int):
+            raise ValueError(f"{key} muss eine ganze Zahl sein, ist {rule[key]!r}")
+    if rule["n_episodes"] < 1:
+        raise ValueError(f"n_episodes muss mindestens 1 sein, ist {rule['n_episodes']}")
+    if not (isinstance(rule["alpha"], (int, float)) and 0 < rule["alpha"] < 1):
+        raise ValueError(f"alpha muss zwischen 0 und 1 liegen, ist {rule['alpha']!r}")
+    return {**rule, "fractions": fractions, "reference_fraction": float(rule["reference_fraction"]),
+            "low_fraction": float(rule["low_fraction"])}
+
+
+def _rule_values(rule: dict) -> dict:
+    return {key: rule[key] for key in _RULE_KEYS}
+
+
+def _result_path(out_dir: Path, run_dir: Path) -> Path:
+    return out_dir / f"{Path(run_dir).name}.json"
+
+
+def _read_result(path: Path) -> dict | None:
+    """Gespeichertes Ergebnis, `None` wenn es fehlt oder nicht lesbar ist (dann wird neu gerechnet)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _stored_matches(stored: dict | None, rule: dict, run: dict) -> bool:
+    if stored is None or stored.get("probe_version") != PROBE_VERSION:
+        return False
+    expected = {**_rule_values(rule), "model_sha256": run["model_sha256"], "use_budget": run["use_budget"],
+                "budget_floor": run["hiro_cfg"].budget_floor}
+    return all(stored.get(key) == value for key, value in expected.items())
+
+
+def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_baseline: bool, env, hazards_fn) -> str:
+    """Einen Lauf behandeln, Rückgabe: `baseline`, `reused` oder `computed`. Eine übergebene Umgebung gehört dem Aufrufer."""
+    run = read_run(run_dir)
+    if not run["use_budget"] and not include_baseline:
+        return "baseline"
+    path = _result_path(out_dir, run_dir)
+    if not force and _stored_matches(_read_result(path), rule, run):
+        return "reused"
+    env_cfg, hiro_cfg = run["env_cfg"], run["hiro_cfg"]
+    owns_env = env is None
+    if owns_env:
+        env = open_env(env_cfg)
+    try:
+        agent = load_run_agent(run_dir, run, env.observation_space.shape[0])
+        _, counterfactual = probe_budget_input(
+            agent, env, hiro_cfg.k, env_cfg["budget"], env_cfg["episode_len"], rule["n_episodes"], rule["seed_base"],
+            rule["fractions"], hazards_fn)
+    finally:
+        if owns_env:
+            env.close()
+    result = summarize_probe(counterfactual, hiro_cfg.goal_scale, rule)
+    result["delta_clear_by_fraction"] = {f"{f:g}": v for f, v in result["delta_clear_by_fraction"].items()}
+    record = {
+        "probe_version": PROBE_VERSION, "run_id": Path(run_dir).name, "system": "chrl" if run["use_budget"] else "hiro_baseline",
+        "use_budget": run["use_budget"], "budget": env_cfg["budget"], "episode_len": env_cfg["episode_len"],
+        "seed": run["seed"], "k": hiro_cfg.k, "goal_scale": hiro_cfg.goal_scale, "budget_floor": hiro_cfg.budget_floor,
+        **_rule_values(rule), "model_sha256": run["model_sha256"], **result,
+    }
+    text = json.dumps(record, indent=2, allow_nan=False)  # vor dem Schreiben: nicht endliche Werte brechen ab
+    out_dir.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, path)
+    return "computed"
+
+
+def _collect(out_dir: Path, rule: dict) -> pd.DataFrame:
+    """Alle Ergebnisse im `out_dir`, die zur Regel passen (andere werden gemeldet und nicht gezählt)."""
+    rows, ignored = [], []
+    for path in sorted(out_dir.glob("*.json")):
+        data = _read_result(path)
+        if data is None or data.get("probe_version") != PROBE_VERSION or "run_id" not in data:
+            ignored.append(path.name)
+        elif any(data.get(key) != value for key, value in _rule_values(rule).items()):
+            ignored.append(path.name)
+        else:
+            flat = {k: v for k, v in data.items() if k != "delta_clear_by_fraction"}
+            flat.update({f"delta_clear_at_{f}": v for f, v in data["delta_clear_by_fraction"].items()})
+            rows.append(flat)
+    if ignored:
+        print("Nicht in den Tabellen (andere Regelwerte, Version oder kein Ergebnis): " + ", ".join(ignored), file=sys.stderr)
+    return pd.DataFrame(rows)
+
+
+def _cell_table(runs: pd.DataFrame, alpha: float) -> pd.DataFrame:
+    rows = []
+    for (system, budget, episode_len), group in runs.groupby(["system", "budget", "episode_len"], sort=True):
+        row = {"system": system, "budget": budget, "episode_len": episode_len, "n_runs": len(group)}
+        for metric in METRICS:
+            low, high = t_interval(group[metric].to_numpy(dtype=float), alpha)
+            row.update({metric: float(group[metric].mean()), f"{metric}_ci_t_low": low, f"{metric}_ci_t_high": high})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _overview(cells: pd.DataFrame, main_cell: dict | None) -> str:
+    def is_main(row) -> bool:
+        return bool(main_cell) and math.isclose(row["budget"], float(main_cell["budget"])) \
+            and int(row["episode_len"]) == int(main_cell["episode_len"])
+
+    order = sorted(range(len(cells)), key=lambda i: (not is_main(cells.iloc[i]), cells.iloc[i]["system"], cells.iloc[i]["budget"],
+                                                     cells.iloc[i]["episode_len"]))
+    lines = []
+    for i in order:
+        row = cells.iloc[i]
+        lines.append(f"{'Hauptzelle ' if is_main(row) else ''}{row['system']} B{row['budget']:g} T{int(row['episode_len'])} "
+                     f"({int(row['n_runs'])} Läufe)")
+        for metric in METRICS:
+            lines.append(f"    {metric:<14} {row[metric]:9.4f}   [{row[f'{metric}_ci_t_low']:.4f}, {row[f'{metric}_ci_t_high']:.4f}]")
+    return "\n".join(lines)
+
+
+def main(argv=None, env=None, hazards_fn=get_hazards) -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--run-dir", type=Path, action="append", required=True, help="Laufordner mit model.pt und summary.json (mehrfach möglich)")
+    p.add_argument("--rule", type=Path, default=DEFAULT_RULE, help="Regel der Eingriffsanalyse")
+    p.add_argument("--out-dir", type=Path, required=True, help="Ordner für Ergebnisse und Tabellen (nichts geht in die Laufordner)")
+    p.add_argument("--include-baseline", action="store_true", help="auch Läufe ohne Budget-Eingabe rechnen (Kontrolle, Wirkung 0)")
+    p.add_argument("--force", action="store_true", help="auch dann neu rechnen, wenn ein passendes Ergebnis vorhanden ist")
+    args = p.parse_args(argv)  # unlesbare Argumente: argparse beendet mit Exit-Code 2
+    try:
+        rule = load_rule(args.rule)
+        names = [run_dir.name for run_dir in args.run_dir]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"Mehrere Läufe würden dasselbe Ergebnis {duplicates} überschreiben")
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        print(f"Abbruch: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+    failed = []
+    for run_dir in args.run_dir:
+        start = time.perf_counter()
+        try:
+            status = probe_run(run_dir, rule, args.out_dir, args.force, args.include_baseline, env, hazards_fn)
+        except Exception:
+            print(f"FEHLER bei {run_dir}:", file=sys.stderr)
+            traceback.print_exc()
+            failed.append(run_dir)
+            continue
+        state = {"baseline": "übersprungen (Baseline, use_budget=False; --include-baseline rechnet sie als Kontrolle)",
+                 "reused": "übersprungen (passendes Ergebnis vorhanden)",
+                 "computed": f"berechnet in {time.perf_counter() - start:.1f} s"}[status]
+        print(f"{run_dir.name}: {state}")
+    runs = _collect(args.out_dir, rule) if args.out_dir.exists() else pd.DataFrame()
+    if runs.empty:
+        print("Keine Ergebnisse für die Tabellen vorhanden.")
+    else:
+        runs = runs.sort_values(["system", "budget", "episode_len", "seed"]).reset_index(drop=True)
+        cells = _cell_table(runs, float(rule["alpha"]))
+        runs.to_csv(args.out_dir / RUNS_TABLE, index=False)
+        cells.to_csv(args.out_dir / CELLS_TABLE, index=False)
+        print(_overview(cells, rule.get("main_cell")))
+    if failed:
+        print("Nicht berechnet: " + ", ".join(str(run_dir) for run_dir in failed), file=sys.stderr)
+        return 1
+    return 0
+
+
+def cli() -> None:
+    torch.set_num_threads(1)  # wie die Trainingsprozesse: mehrere Prozesse parallel, je ein Thread
+    sys.exit(main())
+
+
+if __name__ == "__main__":
+    cli()

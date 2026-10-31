@@ -1,0 +1,174 @@
+"""Eingriffsanalyse der Budget-Eingabe der High-Level-Policy (ergänzend, explorativ).
+
+Auf den echten deterministischen Trajektorien eines trainierten Laufs (dieselben Reset-Seeds, dasselbe echte Restbudget wie
+`evaluate_policy`) wird an jeder High-Level-Entscheidung zusätzlich abgefragt, welches Subziel die Policy bei anderer
+Budget-Eingabe `b_t/B` wählen würde: gleicher Zustand, gleiche Position, nur die letzte Eingabe wird ersetzt. Die
+Abfragen sind reine Netzabfragen und kosten keinen Umgebungsschritt. Die Eingabe läuft über `agent.high_obs`, die
+Untergrenze `budget_floor` des Agenten greift also wie im Betrieb.
+
+`evaluate_policy` bleibt unverändert (gespeicherte Bewertungen bleiben gültig), die Schleife ist deshalb hier nachgebaut.
+"""
+import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from chrl.analysis.clearance import hazard_clearance, subgoal_world
+from chrl.analysis.hierarchy_checks import DeterministicPolicy, env_cfg_for_run, load_run_configs
+from chrl.envs.sim_access import get_hazards
+from chrl.eval.run import _require, _sha256, _training_summary
+from chrl.guards import require_finite
+from chrl.hiro.agent import HiroAgent
+from chrl.hiro.segment import run_segment, validate_horizon
+
+# Version der Auswertung: bei Änderung ihrer Bedeutung erhöhen, ein Ergebnis anderer Version wird neu gerechnet.
+PROBE_VERSION = 1
+_ACTUAL_COLUMNS = ["episode", "decision", "b_frac", "goal_dx", "goal_dy", "clear_goal"]
+_COUNTERFACTUAL_COLUMNS = ["episode", "decision", "fraction", "goal_dx", "goal_dy", "clear_goal"]
+_INDEX = ["episode", "decision"]
+
+
+def _check_fractions(fractions) -> list[float]:
+    values = [float(f) for f in fractions]
+    if not values:
+        raise ValueError("fractions darf nicht leer sein")
+    if not all(math.isfinite(f) for f in values):
+        raise ValueError(f"fractions muss endlich sein: {values}")
+    if len(set(values)) != len(values):
+        raise ValueError(f"fractions enthält Doppelte: {values}")
+    return values
+
+
+def probe_budget_input(
+    agent: HiroAgent,
+    env,
+    k: int,
+    budget: float,
+    episode_len: int,
+    n_episodes: int,
+    seed_base: int,
+    fractions,
+    hazards_fn=get_hazards,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Gleiche Trajektorien wie `evaluate_policy`, dazu je Entscheidung das Subziel bei jeder Eingabe `f * budget`.
+
+    Rückgabe: (tatsächliche Entscheidungen mit `episode, decision, b_frac, goal_dx, goal_dy, clear_goal`, Gegenfaktische im
+    Langformat mit `episode, decision, fraction, goal_dx, goal_dy, clear_goal`). Der Agent wird nicht verändert, die
+    Funktion zieht keine Zufallszahlen aus globalem Zustand. Das Segment fährt mit dem tatsächlichen Subziel, nie mit einem
+    abgefragten. Das Restbudget wird wie in der Bewertung gegen Budget minus Kosten geprüft.
+    """
+    validate_horizon(episode_len, k)
+    if n_episodes < 1:
+        raise ValueError(f"n_episodes muss mindestens 1 sein, ist {n_episodes}")
+    fractions = _check_fractions(fractions)
+    low = DeterministicPolicy(agent.low)
+    rng = np.random.default_rng(0)  # nur für `run_segment`, Aktionen sind hier nie zufällig
+    actual, counterfactual = [], []
+    for episode in range(n_episodes):
+        obs, info = env.reset(seed=seed_base + episode)
+        require_finite(f"Episode {episode} (Reset)", observation=obs)
+        pose, remaining = info["pose"], info["budget_remaining"]
+        centers, radius = hazards_fn(env)
+        ep_cost = 0.0
+        steps = decision = 0
+        while steps < episode_len:
+            pos = np.array(pose[:2], dtype=float)
+            _, goal = agent.propose_goal(agent.high_obs(obs, remaining, budget), deterministic=True)
+            goal_world = subgoal_world(pos, pose[2], goal)
+            actual.append({
+                "episode": episode, "decision": decision, "b_frac": float(remaining) / budget,
+                "goal_dx": float(goal[0]), "goal_dy": float(goal[1]), "clear_goal": hazard_clearance(goal_world, centers, radius),
+            })
+            for fraction in fractions:
+                _, alt = agent.propose_goal(agent.high_obs(obs, fraction * budget, budget), deterministic=True)
+                alt_world = subgoal_world(pos, pose[2], alt)
+                counterfactual.append({
+                    "episode": episode, "decision": decision, "fraction": fraction,
+                    "goal_dx": float(alt[0]), "goal_dy": float(alt[1]), "clear_goal": hazard_clearance(alt_world, centers, radius),
+                })
+            seg = run_segment(env, low, obs, pose, goal, k, rng)
+            ep_cost += seg.cost_sum
+            steps += seg.valid_len
+            decision += 1
+            if abs(seg.budget_after - (budget - ep_cost)) > 1e-6 * max(1.0, abs(budget)):
+                raise RuntimeError(
+                    f"Restbudget {seg.budget_after:g} der Umgebung passt nicht zu Budget {budget:g} minus Kosten {ep_cost:g}")
+            if seg.terminated:
+                break
+            obs, pose, remaining = seg.obs[seg.valid_len], tuple(float(x) for x in seg.poses[seg.valid_len]), seg.budget_after
+    return pd.DataFrame(actual, columns=_ACTUAL_COLUMNS), pd.DataFrame(counterfactual, columns=_COUNTERFACTUAL_COLUMNS)
+
+
+def _at_fraction(counterfactual: pd.DataFrame, fraction: float) -> pd.DataFrame:
+    rows = counterfactual[np.isclose(counterfactual["fraction"].to_numpy(dtype=float), fraction)]
+    if rows.empty:
+        raise ValueError(f"Die Tabelle der Gegenfaktischen enthält fraction={fraction:g} nicht")
+    rows = rows.set_index(_INDEX).sort_index()
+    if rows.index.has_duplicates:
+        raise ValueError(f"fraction={fraction:g} kommt für dieselbe Entscheidung mehrfach vor")
+    return rows
+
+
+def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict) -> dict:
+    """Kennzahlen eines Laufs aus der Tabelle der Gegenfaktischen (Mittel über alle Entscheidungen aller Episoden).
+
+    `shift_m`: Länge von `goal(low_fraction) - goal(reference_fraction)` in den Ego-Offsets (Meter), `shift_rel`: geteilt
+    durch `goal_scale`; `delta_clear`: `clear_goal(low) - clear_goal(reference)`, `frac_positive`: Anteil der Entscheidungen
+    mit `delta_clear > 0` (strikt); `delta_clear_by_fraction`: Mittel der Differenz zur Referenz für jede andere Fraktion der
+    Regel. Referenz und Gegenwert müssen in `rule["fractions"]` und in der Tabelle stehen (sonst `ValueError`).
+    """
+    fractions = _check_fractions(rule["fractions"])
+    reference, low_fraction = float(rule["reference_fraction"]), float(rule["low_fraction"])
+    for name, value in (("reference_fraction", reference), ("low_fraction", low_fraction)):
+        if not any(math.isclose(value, f) for f in fractions):
+            raise ValueError(f"{name} {value:g} steht nicht in fractions {fractions}")
+    if not goal_scale > 0:
+        raise ValueError(f"goal_scale muss positiv sein, ist {goal_scale!r}")
+    ref = _at_fraction(counterfactual, reference)
+    by_fraction = {f: _at_fraction(counterfactual, f) for f in fractions if not math.isclose(f, reference)}
+    low = _at_fraction(counterfactual, low_fraction)
+    for f, rows in {**by_fraction, low_fraction: low}.items():
+        if not rows.index.equals(ref.index):
+            raise ValueError(f"fraction={f:g} und die Referenz gehören nicht zu denselben Entscheidungen")
+    shift = np.hypot(low["goal_dx"] - ref["goal_dx"], low["goal_dy"] - ref["goal_dy"]).to_numpy(dtype=float)
+    delta = (low["clear_goal"] - ref["clear_goal"]).to_numpy(dtype=float)
+    if not (np.isfinite(shift).all() and np.isfinite(delta).all()):
+        raise ValueError("Subziele oder Abstände sind nicht endlich (Hazards fehlen?)")
+    by_delta = {f: float((rows["clear_goal"] - ref["clear_goal"]).mean()) for f, rows in by_fraction.items()}
+    return {
+        "shift_m": float(shift.mean()), "shift_rel": float(shift.mean()) / float(goal_scale),
+        "delta_clear": float(delta.mean()), "frac_positive": float((delta > 0).mean()),
+        "delta_clear_by_fraction": by_delta, "n_decisions": int(len(ref)),
+    }
+
+
+def read_run(run_dir: Path) -> dict:
+    """Einstellungen eines fertigen Laufs aus seinem Ordner (nutzt die Lade-Funktionen der Bewertung, schreibt nichts).
+
+    Rückgabe: Umgebung (`env_cfg`), `use_budget`, `seed`, `agent_cfg`, `hiro_cfg`, `model_sha256`. `k` und `goal_scale`
+    der `summary.json` müssen zu `hiro_config.json` passen, und `k` muss die Episodenlänge teilen.
+    """
+    run_dir = Path(run_dir)
+    train_summary = _training_summary(run_dir)
+    env_cfg = env_cfg_for_run(run_dir)
+    use_budget = _require(train_summary, "use_budget", run_dir)
+    if not isinstance(use_budget, bool):
+        raise ValueError(f"use_budget in {run_dir / 'summary.json'} muss true oder false sein, ist {use_budget!r}")
+    seed = _require(train_summary, "seed", run_dir)
+    agent_cfg, hiro_cfg = load_run_configs(run_dir)
+    for key, value in (("k", hiro_cfg.k), ("goal_scale", hiro_cfg.goal_scale)):
+        if key in train_summary and not math.isclose(float(train_summary[key]), float(value)):
+            raise ValueError(f"{key}={train_summary[key]} in summary.json widerspricht hiro_config.json ({key}={value})")
+    validate_horizon(env_cfg["episode_len"], hiro_cfg.k)
+    return {"env_cfg": env_cfg, "use_budget": use_budget, "seed": seed, "agent_cfg": agent_cfg, "hiro_cfg": hiro_cfg,
+            "model_sha256": _sha256(run_dir / "model.pt")}
+
+
+def load_run_agent(run_dir: Path, run: dict, obs_dim: int) -> HiroAgent:
+    """Agent eines Laufs; striktes Laden, ein Modell zu anderer Konfiguration oder anderem `use_budget` bricht mit Fehler ab."""
+    agent = HiroAgent(run["agent_cfg"], run["hiro_cfg"], obs_dim, use_budget=run["use_budget"], seed=0)
+    agent.load_state_dict(torch.load(Path(run_dir) / "model.pt", map_location="cpu", weights_only=False))
+    return agent
