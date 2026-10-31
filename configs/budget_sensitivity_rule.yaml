@@ -1,0 +1,22 @@
+# Regel der Eingriffsanalyse: Wie stark ändert sich das Subziel der High-Level-Policy von CHRL, wenn nur die Budget-Eingabe b_t/B
+# verändert wird (gleicher Zustand, gleiche Position)? ERGÄNZEND, nicht primär (die primären Urteile stehen in
+# configs/sweep_analysis.yaml und configs/rq3_rule.yaml und bleiben unverändert).
+# Festgelegt am 2026-10-31, NACH dem beschreibenden Zwischenblick auf 12 Seeds (Protokoll Eintrag 52) und VOR der Anwendung auf
+# die Modelle. Die Analyse ist deshalb explorativ und wird in der BA so gekennzeichnet.
+system: chrl                 # nur Läufe mit Budget-Eingabe; die Baseline hat per Konstruktion Wirkung 0 und dient als Kontrolle im Test
+fractions: [1.0, 0.75, 0.5, 0.25, 0.0]   # b_t/B, die die Policy statt des echten Werts sieht (nach der Untergrenze budget_floor des Laufs)
+reference_fraction: 1.0      # Vergleichswert: noch kein Budget verbraucht
+low_fraction: 0.0            # Gegenwert: Budget aufgebraucht
+n_episodes: 20               # deterministische Episoden je Lauf (Bewertungsschleife mit echten Trajektorien, nur zusätzlich abgefragt)
+seed_base: 1000000           # Episode i startet mit Reset-Seed seed_base + i, dieselben Layouts wie die Bewertung
+alpha: 0.05                  # t-Intervall (95 %) über die Seeds je Zelle
+main_cell: {budget: 25, episode_len: 1000}   # Hauptzelle der Auswertung; alle anderen Zellen werden beschreibend mitberichtet
+# Kennzahlen je Lauf (Mittel über alle Entscheidungen aller Episoden):
+#   shift_m      Länge des Offsets (goal(low) - goal(reference)) in Metern, Mittel
+#   shift_rel    shift_m geteilt durch goal_scale des Laufs
+#   delta_clear  Abstand des Subziels zum nächsten Hazard-Rand bei low_fraction minus bei reference_fraction (Meter)
+#   frac_positive Anteil der Entscheidungen mit delta_clear > 0
+# Je Zelle: Mittel über die Seeds mit t-Intervall. Erwartung aus der Fragestellung: delta_clear > 0 (weniger Budget, größerer
+# Abstand zu den Hazards). Es gibt keine Schwelle für "b_t wird genutzt"; berichtet werden Größen und Vorzeichen, die Einordnung
+# (z. B. im Verhältnis zu goal_scale und zum Hazard-Radius 0,2 m) steht im Text.
+expected_direction: positive
