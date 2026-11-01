@@ -2,6 +2,7 @@
 import dataclasses
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -14,11 +15,12 @@ import torch
 import yaml
 from torch import nn
 
+from chrl.analysis.clearance import hazard_clearance, subgoal_world
 from chrl.analysis.sweep_tables import t_interval
 from chrl.eval.budget_probe import probe_budget_input, summarize_probe
 from chrl.eval.rollout import evaluate_policy
 from chrl.hiro.agent import HiroAgent
-from test_eval_rollout import HIRO, K, OBS_DIM, FakeEvalEnv, _agent, _cfg, _hazards
+from test_eval_rollout import HEADING, HIRO, K, OBS_DIM, FakeEvalEnv, _agent, _cfg, _hazards
 from test_eval_run import BUDGET, EPISODE_LEN, FakeEnv, _write_run
 from test_eval_run import _hazards as _run_hazards
 
@@ -27,6 +29,7 @@ RULE = {"fractions": FRACTIONS, "reference_fraction": 1.0, "low_fraction": 0.0}
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "probe_budget_sensitivity.py"
 REAL_RULE = Path(__file__).resolve().parents[1] / "configs" / "budget_sensitivity_rule.yaml"
 CRITIC_RULE = Path(__file__).resolve().parents[1] / "configs" / "critic_probe_rule.yaml"
+INTERACTION_RULE = Path(__file__).resolve().parents[1] / "configs" / "interaction_probe_rule.yaml"
 GOAL_COLUMNS = ["episode", "decision", "goal_dx", "goal_dy", "clear_goal"]
 
 
@@ -262,6 +265,158 @@ def test_the_critic_query_respects_the_budget_floor_and_costs_no_environment_ste
     assert first.loc[0.0] - first.loc[1.0] == pytest.approx(1.0, abs=1e-5)  # -2 * (0,5 - 1,0)
 
 
+# ----- Vom Critic bevorzugte Aktion (implied_lambda) -----
+
+IMPLIED_COLUMNS = ["implied_dx", "implied_dy", "implied_clear"]
+IMPLIED_NAMES = ("implied_shift_m", "implied_delta_clear", "policy_gap_m", "responsiveness")
+
+
+class _Const(nn.Module):
+    """Reward-Critic Q = a_x + offset."""
+
+    def __init__(self, offset=0.0):
+        super().__init__()
+        self.offset = offset
+
+    def forward(self, obs, act):
+        return act[:, 0] + self.offset
+
+
+class _BudgetTimesAction(nn.Module):
+    """Kosten-Critic Qc = (b_t/B) * a_x; die Budget-Spalte ist die letzte Beobachtungsspalte (CHRL)."""
+
+    def forward(self, obs, act):
+        return obs[:, OBS_DIM] * act[:, 0]
+
+
+def _hand_agent(hiro=HIRO) -> HiroAgent:
+    """CHRL-Agent mit Critics von Hand: min(Qr) = a_x, Qc = b * a_x; bei lambda = 1 ist J = (1 - b) * a_x."""
+    agent = _sensitive(hiro)
+    agent.high.reward_critics = nn.ModuleList([_Const(0.0), _Const(1.0)])
+    agent.high.cost_critic = _BudgetTimesAction()
+    return agent
+
+
+def _probe_implied(agent, n_episodes=3, fractions=FRACTIONS, lam=1.0, grid=3, env=None, budget=25.0):
+    env = env if env is not None else FakeEvalEnv(cost=1.0, budget=budget, episode_len=10)
+    return probe_budget_input(agent, env, K, budget, 10, n_episodes, 1_000_000, fractions, hazards_fn=_hazards,
+                              implied_lambda=lam, implied_grid=grid)
+
+
+def test_implied_off_is_unchanged():
+    agent = _sensitive()
+    plain = _probe(agent)
+    off = probe_budget_input(agent, FakeEvalEnv(cost=1.0, budget=25.0, episode_len=10), K, 25.0, 10, 3, 1_000_000, FRACTIONS,
+                             hazards_fn=_hazards, implied_lambda=None)
+    for a, b in zip(plain, off):
+        pd.testing.assert_frame_equal(a, b)
+    assert not set(IMPLIED_COLUMNS) & set(plain[1].columns)
+    on = _probe_implied(agent, grid=5)
+    pd.testing.assert_frame_equal(plain[0], on[0])  # die tatsächlichen Entscheidungen bleiben gleich
+    pd.testing.assert_frame_equal(plain[1], on[1].drop(columns=IMPLIED_COLUMNS))  # Subziele und Reihenfolge unverändert
+    assert list(on[1].columns) == [*plain[1].columns, *IMPLIED_COLUMNS]
+    both = probe_budget_input(agent, FakeEvalEnv(cost=1.0, budget=25.0, episode_len=10), K, 25.0, 10, 3, 1_000_000, FRACTIONS,
+                              hazards_fn=_hazards, with_critic=True, implied_lambda=1.0, implied_grid=5)
+    assert list(both[1].columns) == [*plain[1].columns, "qc", *IMPLIED_COLUMNS]
+
+
+def test_implied_action_hand_calculation():
+    # J = (1 - b) * a_x. Raster 3 x 3: a_x, a_y in {-1, 0, 1}, a_x ist die äußere Achse. Bei b = 1 ist J überall 0 (Gleichstand):
+    # der erste Rasterpunkt (-1, -1). Bei b = 0,8 und b = 0 liegt das Maximum bei a_x = 1; unter den Gleichständen in a_y der erste: (1, -1).
+    agent = _hand_agent()
+    _, counterfactual = _probe_implied(agent, n_episodes=1, fractions=[1.0, 0.8, 0.0], lam=1.0, grid=3)
+    scale = HIRO.goal_scale
+    first = counterfactual[counterfactual["decision"] == 0].set_index("fraction")
+    assert first.loc[1.0, ["implied_dx", "implied_dy"]].tolist() == pytest.approx([-scale, -scale])
+    assert first.loc[0.8, ["implied_dx", "implied_dy"]].tolist() == pytest.approx([scale, -scale])
+    assert first.loc[0.0, ["implied_dx", "implied_dy"]].tolist() == pytest.approx([scale, -scale])
+    pos = np.zeros(2)  # Startposition der Fake-Umgebung, Blickrichtung HEADING
+    for fraction, goal in ((1.0, [-scale, -scale]), (0.0, [scale, -scale])):
+        expected = hazard_clearance(subgoal_world(pos, HEADING, np.array(goal)), *_hazards(None))
+        assert first.loc[fraction, "implied_clear"] == pytest.approx(expected)
+    result = summarize_probe(counterfactual, goal_scale=scale, rule=RULE)
+    assert result["implied_shift_m"] == pytest.approx(2 * scale)  # (-s, -s) -> (s, -s)
+    table = counterfactual.set_index(["episode", "decision", "fraction"])
+    ref, low = table.xs(1.0, level="fraction"), table.xs(0.0, level="fraction")
+    assert result["implied_delta_clear"] == pytest.approx((low["implied_clear"] - ref["implied_clear"]).mean())
+    assert result["responsiveness"] == pytest.approx(result["shift_m"] / (2 * scale))
+
+
+def test_implied_lambda_weights_the_cost_critic():
+    # J = a_x - lam * b * a_x = (1 - lam * b) * a_x: bei b = 1 und lam = 2 ist J = -a_x, das Maximum liegt bei a_x = -1
+    agent = _hand_agent()
+    _, counterfactual = _probe_implied(agent, n_episodes=1, fractions=[1.0, 0.0], lam=2.0, grid=3)
+    first = counterfactual[counterfactual["decision"] == 0].set_index("fraction")
+    assert first.loc[1.0, "implied_dx"] == pytest.approx(-HIRO.goal_scale)
+    assert first.loc[0.0, "implied_dx"] == pytest.approx(HIRO.goal_scale)
+
+
+def test_the_implied_action_follows_the_floor_of_the_agent_like_the_policy():
+    hiro = dataclasses.replace(HIRO, budget_floor=0.5)
+    _, counterfactual = _probe_implied(_hand_agent(hiro), n_episodes=1, fractions=[1.0, 0.5, 0.0], lam=1.0, grid=5)
+    first = counterfactual[counterfactual["decision"] == 0].set_index("fraction")
+    assert first.loc[0.0, ["implied_dx", "implied_dy"]].tolist() == first.loc[0.5, ["implied_dx", "implied_dy"]].tolist()
+    assert first.loc[1.0, "implied_dx"] != first.loc[0.5, "implied_dx"]
+
+
+def test_baseline_implied_shift_is_zero():
+    agent = _agent(use_budget=False)
+    _, counterfactual = _probe_implied(agent, lam=0.5, grid=5)
+    assert (counterfactual.groupby(["episode", "decision"])[IMPLIED_COLUMNS].nunique() == 1).all().all()
+    result = summarize_probe(counterfactual, goal_scale=HIRO.goal_scale, rule=RULE)
+    assert result["implied_shift_m"] == 0.0 and result["implied_delta_clear"] == 0.0
+    assert math.isnan(result["responsiveness"])  # 0 / 0: bewusst NaN, kein Fehler und keine 0
+
+
+def test_implied_uses_all_grid_points_once():
+    class CountingEnv(FakeEvalEnv):
+        steps = 0
+
+        def step(self, action):
+            type(self).steps += 1
+            return super().step(action)
+
+    seen = {"reward": [], "cost": []}
+
+    class Spy(nn.Module):
+        def __init__(self, inner, key):
+            super().__init__()
+            self.inner, self.key = inner, key
+
+        def forward(self, obs, act):
+            seen[self.key].append((obs.detach().clone(), act.detach().clone(), torch.is_grad_enabled()))
+            return self.inner(obs, act)
+
+    agent = _hand_agent()
+    agent.high.reward_critics = nn.ModuleList([Spy(c, "reward") for c in agent.high.reward_critics])
+    agent.high.cost_critic = Spy(agent.high.cost_critic, "cost")
+    CountingEnv.steps = 0
+    fractions = [1.0, 0.5, 0.0]
+    _, counterfactual = _probe_implied(agent, n_episodes=1, fractions=fractions, grid=4, env=CountingEnv(cost=1.0))
+    pairs = len(counterfactual)
+    assert pairs == 2 * 3 and CountingEnv.steps == 10  # keine zusätzlichen Umgebungsschritte
+    assert len(seen["reward"]) == 2 * pairs and len(seen["cost"]) == pairs  # zwei Reward-Critics, je ein Stapel je Entscheidung und Fraktion
+    for obs, act, grad in [*seen["reward"], *seen["cost"]]:
+        assert not grad and obs.shape == (16, OBS_DIM + 1) and act.shape == (16, 2)
+        assert (obs == obs[0]).all()  # derselbe Zustand in jeder Zeile
+        assert len({tuple(row) for row in act.tolist()}) == 16  # jeder Rasterpunkt genau einmal
+        assert act.min().item() == -1.0 and act.max().item() == 1.0
+    for (obs, _, _), fraction in zip(seen["cost"][:3], fractions):
+        assert obs[0, -1].item() == pytest.approx(fraction)
+
+
+@pytest.mark.parametrize("bad", [-0.1, float("nan"), float("inf")])
+def test_probe_rejects_a_bad_implied_lambda(bad):
+    with pytest.raises(ValueError, match="implied_lambda"):
+        _probe_implied(_sensitive(), lam=bad)
+
+
+@pytest.mark.parametrize("bad", [1, 0, True, 2.5])
+def test_probe_rejects_a_bad_implied_grid(bad):
+    with pytest.raises(ValueError, match="implied_grid"):
+        _probe_implied(_sensitive(), grid=bad)
+
+
 # ----- summarize_probe -----
 
 def _table():
@@ -347,6 +502,55 @@ def test_summarize_probe_rejects_a_non_finite_qc():
         summarize_probe(table, goal_scale=3.0, rule=rule)
 
 
+def _implied_table():
+    """Zwei Entscheidungen, drei Fraktionen, dazu Spalten der bevorzugten Aktion; Handrechnung im Test darunter."""
+    table = _table()
+    table["implied_dx"] = [0.0, 1.5, 0.6, 1.0, 1.0, 1.0]
+    table["implied_dy"] = [0.0, 2.0, 0.8, 1.0, 1.0, 2.0]
+    table["implied_clear"] = [1.0, 1.0, 3.0, 2.0, 2.0, 1.0]
+    return table
+
+
+def test_summarize_probe_implied_matches_a_hand_calculation():
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    result = summarize_probe(_implied_table(), goal_scale=3.0, rule=rule)
+    # implied_shift_m: Entscheidung 0 (0,0) -> (0.6,0.8) = 1.0, Entscheidung 1 (1,1) -> (1,2) = 1.0, Mittel 1.0
+    assert result["implied_shift_m"] == pytest.approx(1.0)
+    # implied_delta_clear: 3.0 - 1.0 = +2.0 und 1.0 - 2.0 = -1.0, Mittel 0.5
+    assert result["implied_delta_clear"] == pytest.approx(0.5)
+    # policy_gap_m über alle sechs Zeilen: Entscheidung 0: 0, hypot(1.2, 1.6) = 2.0, 0; Entscheidung 1: 0, 0, 1.0; Summe 3.0 / 6
+    assert result["policy_gap_m"] == pytest.approx(0.5)
+    # shift_m ist 1.5 (siehe die Handrechnung oben), responsiveness = 1.5 / 1.0
+    assert result["responsiveness"] == pytest.approx(1.5)
+    assert result["shift_m"] == pytest.approx(1.5)
+
+
+def test_summarize_probe_responsiveness_is_nan_when_the_implied_shift_is_zero():
+    table = _implied_table()
+    for fraction in (0.5, 0.0):  # überall dieselbe bevorzugte Aktion wie bei der Referenz
+        for column in ("implied_dx", "implied_dy", "implied_clear"):
+            table.loc[table["fraction"] == fraction, column] = table.loc[table["fraction"] == 1.0, column].to_numpy()
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    result = summarize_probe(table, goal_scale=3.0, rule=rule)
+    assert result["implied_shift_m"] == 0.0 and math.isnan(result["responsiveness"])
+    assert result["shift_m"] == pytest.approx(1.5)
+
+
+def test_summarize_probe_without_implied_columns_has_none_of_the_new_keys():
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    assert not set(IMPLIED_NAMES) & set(summarize_probe(_table(), goal_scale=3.0, rule=rule))
+
+
+def test_summarize_probe_rejects_partial_or_non_finite_implied_columns():
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    with pytest.raises(ValueError, match="implied"):
+        summarize_probe(_implied_table().drop(columns="implied_clear"), goal_scale=3.0, rule=rule)
+    broken = _implied_table()
+    broken.loc[0, "implied_dx"] = np.nan
+    with pytest.raises(ValueError, match="implied"):
+        summarize_probe(broken, goal_scale=3.0, rule=rule)
+
+
 # ----- Skript -----
 
 def _load_script():
@@ -388,8 +592,8 @@ def script():
 
 @pytest.fixture
 def three_chrl_and_a_baseline(tmp_path):
-    runs = [_run(tmp_path, f"chrl_B25_T10_s{i}", model_seed=i, seed=i) for i in range(3)]
-    baseline = _run(tmp_path, "hiro_baseline_B25_T10_s0", use_budget=False)
+    runs = [_run(tmp_path, f"chrl_B25_T10_s{i}", model_seed=i, seed=i, multiplier_mean_last_fifth=0.3) for i in range(3)]
+    baseline = _run(tmp_path, "hiro_baseline_B25_T10_s0", use_budget=False, multiplier_mean_last_fifth=0.3)
     return runs, baseline
 
 
@@ -594,6 +798,134 @@ def test_a_critic_flag_that_is_not_a_boolean_aborts_with_two(tmp_path, script, t
     rule, out = _rule_file(tmp_path / "rule.yaml", critic=value), tmp_path / "out"
     assert _call(script, *_args(runs, rule, out)) == 2
     assert not out.exists()
+
+
+# ----- Skript: bevorzugte Aktion des Critics (Regelschlüssel `implied`) -----
+
+IMPLIED = {"grid_points": 5}
+
+
+def test_script_implied_columns_only_with_rule_key(tmp_path, script, three_chrl_and_a_baseline, capsys):
+    runs, baseline = three_chrl_and_a_baseline
+    out_plain, out_implied = tmp_path / "plain", tmp_path / "implied"
+    # ohne den Schlüssel: nichts davon in JSON, Tabellen oder Übersicht
+    assert _call(script, *_args([*runs, baseline], _rule_file(tmp_path / "plain.yaml"), out_plain, "--include-baseline")) == 0
+    for path in [*out_plain.glob("*.json"), out_plain / "budget_probe_runs.csv", out_plain / "budget_probe_cells.csv"]:
+        text = path.read_text(encoding="utf-8")
+        assert "implied" not in text and "policy_gap" not in text and "responsiveness" not in text
+    assert "responsiveness" not in capsys.readouterr().out
+    # mit dem Schlüssel
+    rule = _rule_file(tmp_path / "implied.yaml", implied=IMPLIED)
+    assert _call(script, *_args([*runs, baseline], rule, out_implied, "--include-baseline")) == 0
+    stored = json.loads((out_implied / f"{runs[1].name}.json").read_text(encoding="utf-8"))
+    assert stored["implied"] == IMPLIED and stored["implied_lambda"] == pytest.approx(0.3)
+    for key in IMPLIED_NAMES:
+        assert key in stored, key
+    assert all(np.isfinite(stored[key]) for key in IMPLIED_NAMES if key != "responsiveness")
+    control = json.loads((out_implied / f"{baseline.name}.json").read_text(encoding="utf-8"))
+    assert control["implied_shift_m"] == 0.0 and control["implied_delta_clear"] == 0.0
+    assert control["responsiveness"] is None  # NaN steht im JSON als null
+    table = pd.read_csv(out_implied / "budget_probe_runs.csv")
+    assert {*IMPLIED_NAMES, "implied_lambda", "implied_grid_points"} <= set(table.columns)
+    assert table["implied_grid_points"].tolist() == [5] * 4
+    base_row = table[table["system"] == "hiro_baseline"].iloc[0]
+    assert math.isnan(base_row["responsiveness"])  # in der CSV ein leeres Feld
+    assert ",," in (out_implied / "budget_probe_runs.csv").read_text(encoding="utf-8")
+    cells = pd.read_csv(out_implied / "budget_probe_cells.csv").set_index("system")
+    values = [json.loads((out_implied / f"{run.name}.json").read_text(encoding="utf-8")) for run in runs]
+    for metric in IMPLIED_NAMES:
+        series = [v[metric] for v in values if v[metric] is not None]  # responsiveness: null (NaN) wird ausgelassen
+        low, high = t_interval(series, 0.05)
+        assert cells.loc["chrl", metric] == pytest.approx(np.mean(series))
+        assert cells.loc["chrl", f"{metric}_ci_t_low"] == pytest.approx(low)
+        assert cells.loc["chrl", f"{metric}_ci_t_high"] == pytest.approx(high)
+    assert math.isnan(cells.loc["hiro_baseline", "responsiveness"])  # keine endlichen Werte: Zelle NaN
+    assert cells.loc["hiro_baseline", "implied_shift_m"] == 0.0
+    assert "responsiveness" in capsys.readouterr().out
+    # die Kennzahlen der Policy sind mit und ohne die Abfrage gleich
+    plain = pd.read_csv(out_plain / "budget_probe_runs.csv")
+    for metric in ("shift_m", "shift_rel", "delta_clear", "frac_positive"):
+        assert plain[metric].tolist() == pytest.approx(table[metric].tolist())
+
+
+def test_script_passes_lambda_from_the_summary_and_grid_from_the_rule(tmp_path, script, monkeypatch):
+    run = _run(tmp_path, "chrl_B25_T10_s0", multiplier_mean_last_fifth=0.7)
+    seen = []
+    real = script.probe_budget_input
+    monkeypatch.setattr(script, "probe_budget_input", lambda *a, **k: (seen.append((k["implied_lambda"], k["implied_grid"])), real(*a, **k))[1])
+    assert _call(script, *_args([run], _rule_file(tmp_path / "r.yaml", implied={"grid_points": 7}), tmp_path / "out")) == 0
+    assert seen == [(0.7, 7)]
+
+
+@pytest.mark.parametrize("lam", [-0.5, float("nan"), float("inf"), "0.3", True, None])
+def test_a_bad_multiplier_fails_that_run_with_exit_one_and_the_others_are_computed(tmp_path, script, three_chrl_and_a_baseline, capsys, lam):
+    runs, _ = three_chrl_and_a_baseline
+    broken = _run(tmp_path, "chrl_B25_T10_s9", seed=9, multiplier_mean_last_fifth=lam)
+    rule, out = _rule_file(tmp_path / "rule.yaml", implied=IMPLIED), tmp_path / "out"
+    assert _call(script, *_args([broken, *runs], rule, out)) == 1
+    assert len(list(out.glob("*.json"))) == 3 and len(pd.read_csv(out / "budget_probe_runs.csv")) == 3
+    assert "multiplier_mean_last_fifth" in capsys.readouterr().err
+
+
+def test_a_missing_multiplier_fails_that_run_only_when_the_rule_asks_for_it(tmp_path, script, three_chrl_and_a_baseline, capsys):
+    runs, _ = three_chrl_and_a_baseline
+    without = _run(tmp_path, "chrl_B25_T10_s9", seed=9)  # summary.json ohne multiplier_mean_last_fifth
+    assert _call(script, *_args([without], _rule_file(tmp_path / "plain.yaml"), tmp_path / "plain")) == 0  # ohne `implied` egal
+    assert _call(script, *_args([without, *runs], _rule_file(tmp_path / "rule.yaml", implied=IMPLIED), tmp_path / "out")) == 1
+    assert "multiplier_mean_last_fifth" in capsys.readouterr().err
+    assert len(list((tmp_path / "out").glob("*.json"))) == 3
+
+
+def test_a_stored_result_matches_only_with_the_same_implied_setting_and_multiplier(tmp_path, script, three_chrl_and_a_baseline, monkeypatch):
+    runs, _ = three_chrl_and_a_baseline
+    out = tmp_path / "out"
+    plain, implied5, implied7 = (_rule_file(tmp_path / "plain.yaml"), _rule_file(tmp_path / "i5.yaml", implied=IMPLIED),
+                                 _rule_file(tmp_path / "i7.yaml", implied={"grid_points": 7}))
+    calls = []
+    real = script.probe_budget_input
+    monkeypatch.setattr(script, "probe_budget_input", lambda *a, **k: (calls.append(k["implied_grid"]), real(*a, **k))[1])
+    one = runs[:1]
+    assert _call(script, *_args(one, plain, out)) == 0 and len(calls) == 1
+    assert _call(script, *_args(one, implied5, out)) == 0 and len(calls) == 2  # Ergebnis ohne `implied`: neu
+    assert _call(script, *_args(one, implied5, out)) == 0 and len(calls) == 2  # passend: übersprungen
+    assert _call(script, *_args(one, implied7, out)) == 0 and len(calls) == 3  # anderes Raster: neu
+    assert _call(script, *_args(one, plain, out)) == 0 and len(calls) == 4  # Ergebnis mit `implied`, Regel ohne: neu
+    assert "implied" not in (out / f"{runs[0].name}.json").read_text(encoding="utf-8")
+    assert _call(script, *_args(one, implied5, out)) == 0 and len(calls) == 5
+    _run(tmp_path, runs[0].name, model_seed=0, seed=0, multiplier_mean_last_fifth=0.9)  # dasselbe Modell, anderes lambda
+    assert _call(script, *_args(one, implied5, out)) == 0 and len(calls) == 6
+    assert _call(script, *_args(one, implied5, out)) == 0 and len(calls) == 6
+
+
+def test_the_tables_ignore_results_of_another_implied_setting(tmp_path, script, three_chrl_and_a_baseline):
+    runs, _ = three_chrl_and_a_baseline
+    out = tmp_path / "out"
+    assert _call(script, *_args(runs[:2], _rule_file(tmp_path / "i7.yaml", implied={"grid_points": 7}), out)) == 0
+    assert _call(script, *_args(runs[2:], _rule_file(tmp_path / "i5.yaml", implied=IMPLIED), out)) == 0
+    assert len(pd.read_csv(out / "budget_probe_runs.csv")) == 1  # nur das passende Ergebnis
+
+
+@pytest.mark.parametrize("value", ["yes", 5, None, [5], {}, {"grid_points": 1}, {"grid_points": 2.5}, {"grid_points": True},
+                                   {"grid_points": "21"}, {"grid_points": 5, "extra": 1}])
+def test_an_unusable_implied_setting_aborts_with_two_before_any_output(tmp_path, script, three_chrl_and_a_baseline, value):
+    runs, _ = three_chrl_and_a_baseline
+    rule, out = _rule_file(tmp_path / "rule.yaml", implied=value), tmp_path / "out"
+    assert _call(script, *_args(runs, rule, out)) == 2
+    assert not out.exists()
+
+
+def test_the_shipped_interaction_rule_is_the_critic_rule_plus_the_implied_setting(tmp_path, script, three_chrl_and_a_baseline):
+    critic = yaml.safe_load(CRITIC_RULE.read_text(encoding="utf-8"))
+    interaction = yaml.safe_load(INTERACTION_RULE.read_text(encoding="utf-8"))
+    assert interaction == {**critic, "implied": {"grid_points": 21}}
+    assert interaction["critic"] is True
+    header = INTERACTION_RULE.read_text(encoding="utf-8")
+    assert "Eintrag 57" in header and "2026-11-01" in header and "Es gibt keine Schwelle" in header
+    runs, _ = three_chrl_and_a_baseline
+    assert _call(script, *_args(runs[:1], INTERACTION_RULE, tmp_path / "out")) == 0
+    stored = json.loads((tmp_path / "out" / f"{runs[0].name}.json").read_text(encoding="utf-8"))
+    assert stored["n_episodes"] == 20 and stored["implied"] == {"grid_points": 21} and "qc_shift" in stored
+    assert all(np.isfinite(stored[key]) for key in IMPLIED_NAMES if key != "responsiveness")
 
 
 def test_script_runs_torch_with_one_thread(script, monkeypatch):

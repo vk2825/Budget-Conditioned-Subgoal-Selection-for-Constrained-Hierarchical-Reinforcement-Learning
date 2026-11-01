@@ -1,0 +1,26 @@
+# Regel der Wechselwirkungs-Messung (Protokoll Eintrag 57, festgelegt 2026-11-01 vor der Anwendung auf Modelle).
+# Wie critic_probe_rule.yaml, zusätzlich wird an denselben Entscheidungen die Aktion bestimmt, die der Critic bei jeder
+# Budget-Eingabe bevorzugt (Maximum von min(Qr) - lambda * Qc über ein Raster 21 x 21, lambda aus summary.json).
+# Es gibt keine Schwelle. Berichtet werden implied_shift_m neben shift_m, implied_delta_clear, policy_gap_m und responsiveness.
+# Lesart (Hypothese, nicht Teil eines Urteils): implied_shift_m klein -> das Ziel liefert keinen Anreiz, die Aktion von b
+# abhängig zu machen; implied_shift_m groß bei kleinem shift_m oder großem policy_gap_m -> der Actor setzt den Anreiz nicht um.
+# Ergänzend und explorativ, ändert keines der vorab festgelegten Urteile.
+# Zusätzliche Kennzahlen je Lauf (Mittel über alle Entscheidungen aller Episoden):
+#   implied_shift_m      Länge von implied_goal(low_fraction) - implied_goal(reference_fraction) in den Ego-Offsets (Meter)
+#   implied_delta_clear  Mittel von implied_clear(low_fraction) - implied_clear(reference_fraction)
+#   policy_gap_m         Mittel über Entscheidungen und alle Fraktionen von ||policy_goal(f) - implied_goal(f)||
+#   responsiveness       shift_m / implied_shift_m (NaN, wenn implied_shift_m = 0; in der JSON-Datei null, in der CSV ein leeres Feld)
+# Je Zelle: Mittel über die Seeds mit t-Intervall (wie die übrigen Kennzahlen), NaN-Läufe werden bei responsiveness ausgelassen.
+# Die vom Critic bevorzugte Aktion ist der erste Rasterpunkt mit dem größten J(a) = min(Qr1, Qr2)(s, a, f) - lambda * Qc(s, a, f);
+# das Raster besteht aus numpy.linspace(-1, 1, grid_points) je Achse (alle Kombinationen, die x-Achse außen).
+critic: true
+implied: {grid_points: 21}
+system: chrl
+fractions: [1.0, 0.75, 0.5, 0.25, 0.0]
+reference_fraction: 1.0
+low_fraction: 0.0
+n_episodes: 20
+seed_base: 1000000
+alpha: 0.05
+main_cell: {budget: 25, episode_len: 1000}
+expected_direction: positive

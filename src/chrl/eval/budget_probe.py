@@ -10,6 +10,11 @@ Untergrenze `budget_floor` des Agenten greift also wie im Betrieb.
 
 Optional (`with_critic`) wird zusätzlich der Kosten-Critic des High-Levels für die tatsächlich gewählte Aktion bei jeder
 Budget-Eingabe abgefragt: Er zeigt das Lernsignal, dem der Actor folgt, unabhängig vom Rauschen der Policy.
+
+Optional (`implied_lambda`) wird außerdem die Aktion bestimmt, die die Critics bei jeder Budget-Eingabe bevorzugen: das Maximum
+von `J(a) = min(Qr1, Qr2)(s, a) - lambda * Qc(s, a)` über ein Raster im High-Level-Aktionsraum. `J` ist das Actor-Ziel von
+`SACAgent._actor_loss` bis auf den Entropieterm und die Normierung `1 / (1 + lambda)`, die das Maximum nicht ändern. Der
+Vergleich mit dem, was die Policy tut, trennt "das Ziel liefert keinen Anreiz" von "der Actor setzt den Anreiz nicht um".
 """
 import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
 
@@ -25,6 +30,7 @@ from chrl.envs.sim_access import get_hazards
 from chrl.eval.run import _require, _sha256, _training_summary
 from chrl.guards import require_finite
 from chrl.hiro.agent import HiroAgent
+from chrl.hiro.goals import scale_goal
 from chrl.hiro.segment import run_segment, validate_horizon
 
 # Version der Auswertung: bei Änderung ihrer Bedeutung erhöhen, ein Ergebnis anderer Version wird neu gerechnet.
@@ -32,6 +38,7 @@ PROBE_VERSION = 1
 _ACTUAL_COLUMNS = ["episode", "decision", "b_frac", "goal_dx", "goal_dy", "clear_goal"]
 _COUNTERFACTUAL_COLUMNS = ["episode", "decision", "fraction", "goal_dx", "goal_dy", "clear_goal"]
 _CRITIC_COLUMN = "qc"
+_IMPLIED_COLUMNS = ["implied_dx", "implied_dy", "implied_clear"]
 _INDEX = ["episode", "decision"]
 
 
@@ -46,6 +53,34 @@ def _check_fractions(fractions) -> list[float]:
     return values
 
 
+def check_implied(implied_lambda, implied_grid) -> tuple[float, int]:
+    """`implied_lambda` (endlich, nicht negativ) und `implied_grid` (ganze Zahl, mindestens 2) prüfen, sonst `ValueError`."""
+    if (isinstance(implied_lambda, bool) or not isinstance(implied_lambda, (int, float, np.integer, np.floating))
+            or not math.isfinite(implied_lambda) or implied_lambda < 0):
+        raise ValueError(f"implied_lambda muss eine endliche Zahl >= 0 sein, ist {implied_lambda!r}")
+    if isinstance(implied_grid, bool) or not isinstance(implied_grid, (int, np.integer)) or implied_grid < 2:
+        raise ValueError(f"implied_grid muss eine ganze Zahl >= 2 sein, ist {implied_grid!r}")
+    return float(implied_lambda), int(implied_grid)
+
+
+def _action_grid(n: int) -> torch.Tensor:
+    """Alle `n * n` Aktionen `(a_x, a_y)` mit `numpy.linspace(-1, 1, n)` je Achse, die x-Achse außen (Zeile i * n + j = (g_i, g_j))."""
+    axis = np.linspace(-1.0, 1.0, n)
+    gx, gy = np.meshgrid(axis, axis, indexing="ij")
+    return torch.as_tensor(np.stack([gx.ravel(), gy.ravel()], axis=1), dtype=torch.float32)
+
+
+def _preferred_action(high, high_obs: np.ndarray, implied_lambda: float, actions: torch.Tensor) -> np.ndarray:
+    """Aktion aus `actions` mit dem größten `min(Qr) - lambda * Qc` für die High-Level-Beobachtung (Gleichstand: erste)."""
+    obs = torch.as_tensor(high_obs, dtype=torch.float32).unsqueeze(0).expand(len(actions), -1)
+    with torch.no_grad():
+        q_reward = torch.stack([critic(obs, actions) for critic in high.reward_critics]).min(dim=0).values
+        objective = (q_reward - implied_lambda * high.cost_critic(obs, actions)).numpy().astype(float)
+    if not np.isfinite(objective).all():
+        raise ValueError("Das Ziel der Critics (min Qr - lambda * Qc) ist an mindestens einem Rasterpunkt nicht endlich")
+    return actions[int(np.argmax(objective))].numpy()
+
+
 def probe_budget_input(
     agent: HiroAgent,
     env,
@@ -57,6 +92,8 @@ def probe_budget_input(
     fractions,
     hazards_fn=get_hazards,
     with_critic: bool = False,
+    implied_lambda: float | None = None,
+    implied_grid: int = 21,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Gleiche Trajektorien wie `evaluate_policy`, dazu je Entscheidung das Subziel bei jeder Eingabe `f * budget`.
 
@@ -69,6 +106,14 @@ def probe_budget_input(
     High-Levels für die High-Level-Beobachtung der Fraktion und die tatsächlich gewählte Aktion der Entscheidung (die Aktion
     bleibt fest, nur die Budget-Eingabe wechselt). Das sind reine Netzabfragen unter `torch.no_grad()`. Ohne `with_critic`
     sind beide Tabellen unverändert.
+
+    Mit `implied_lambda` hat die Tabelle der Gegenfaktischen zusätzlich die Spalten `implied_dx`, `implied_dy`, `implied_clear`:
+    Subziel-Offset (Ego-System) und Abstand zum nächsten Hazard-Rand der Aktion, die die Critics des High-Levels bei der
+    Beobachtung der Fraktion bevorzugen. Das Maximum von `min(Qr1, Qr2) - implied_lambda * Qc` wird über ein Raster
+    `implied_grid` x `implied_grid` gleichmäßiger Punkte in [-1, 1]^2 gesucht (alle Punkte in einem Stapel je Entscheidung und
+    Fraktion, unter `torch.no_grad()`, bei Gleichstand der erste Rasterpunkt); das Subziel entsteht wie bei der Policy über
+    `scale_goal`. Die Beobachtung kommt aus `high_obs`, die Untergrenze `budget_floor` greift also auch hier. Ohne
+    `implied_lambda` sind beide Tabellen unverändert.
     """
     validate_horizon(episode_len, k)
     if n_episodes < 1:
@@ -77,6 +122,13 @@ def probe_budget_input(
     cost_critic = agent.high.cost_critic
     if with_critic and cost_critic is None:
         raise ValueError("with_critic verlangt einen Kosten-Critic im High-Level")
+    implied = implied_lambda is not None
+    if implied:
+        implied_lambda, implied_grid = check_implied(implied_lambda, implied_grid)
+        if cost_critic is None:
+            raise ValueError("implied_lambda verlangt einen Kosten-Critic im High-Level")
+        grid_actions = _action_grid(implied_grid)
+        goal_scale = agent.hiro_cfg.goal_scale
     low = DeterministicPolicy(agent.low)
     rng = np.random.default_rng(0)  # nur für `run_segment`, Aktionen sind hier nie zufällig
     actual, counterfactual = [], []
@@ -108,6 +160,12 @@ def probe_budget_input(
                     with torch.no_grad():
                         row[_CRITIC_COLUMN] = float(cost_critic(torch.as_tensor(alt_obs, dtype=torch.float32).unsqueeze(0),
                                                                 action_tensor)[0])
+                if implied:
+                    implied_goal = scale_goal(_preferred_action(agent.high, alt_obs, implied_lambda, grid_actions), goal_scale)
+                    row.update({
+                        "implied_dx": float(implied_goal[0]), "implied_dy": float(implied_goal[1]),
+                        "implied_clear": hazard_clearance(subgoal_world(pos, pose[2], implied_goal), centers, radius),
+                    })
                 counterfactual.append(row)
             seg = run_segment(env, low, obs, pose, goal, k, rng)
             ep_cost += seg.cost_sum
@@ -119,7 +177,7 @@ def probe_budget_input(
             if seg.terminated:
                 break
             obs, pose, remaining = seg.obs[seg.valid_len], tuple(float(x) for x in seg.poses[seg.valid_len]), seg.budget_after
-    columns = [*_COUNTERFACTUAL_COLUMNS, _CRITIC_COLUMN] if with_critic else _COUNTERFACTUAL_COLUMNS
+    columns = [*_COUNTERFACTUAL_COLUMNS, *([_CRITIC_COLUMN] if with_critic else []), *(_IMPLIED_COLUMNS if implied else [])]
     return pd.DataFrame(actual, columns=_ACTUAL_COLUMNS), pd.DataFrame(counterfactual, columns=columns)
 
 
@@ -145,6 +203,13 @@ def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict)
     `qc(low_fraction) - qc(reference_fraction)` über die Entscheidungen, und `qc_shift_rel`, `qc_shift` geteilt durch das
     Mittel von `|qc(reference_fraction)|` (ist dieses Mittel genau 0: 0,0 bei `qc_shift == 0`, sonst `ValueError`). Ohne die
     Spalte bleibt das Ergebnis genau wie bisher.
+
+    Hat die Tabelle die Spalten `implied_dx`, `implied_dy`, `implied_clear` (Aufruf mit `implied_lambda`), kommen hinzu:
+    `implied_shift_m` (Länge von `implied_goal(low) - implied_goal(reference)`), `implied_delta_clear`
+    (`implied_clear(low) - implied_clear(reference)`), `policy_gap_m` (Mittel über Entscheidungen und alle Fraktionen der Regel von
+    `||policy_goal(f) - implied_goal(f)||`) und `responsiveness` (`shift_m / implied_shift_m`). Ist `implied_shift_m` genau 0,
+    ist `responsiveness` bewusst `NaN` (0 / 0 sagt nichts, weder 0 noch ein Fehler). Fehlt eine der drei Spalten oder ist ein Wert
+    nicht endlich, ist das ein `ValueError`.
     """
     fractions = _check_fractions(rule["fractions"])
     reference, low_fraction = float(rule["reference_fraction"]), float(rule["low_fraction"])
@@ -171,7 +236,28 @@ def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict)
     }
     if _CRITIC_COLUMN in counterfactual.columns:
         result.update(_critic_shift(ref, low))
+    if any(column in counterfactual.columns for column in _IMPLIED_COLUMNS):
+        result.update(_implied_summary(ref, low, by_fraction, result["shift_m"]))
     return result
+
+
+def _implied_summary(ref: pd.DataFrame, low: pd.DataFrame, by_fraction: dict, shift_m: float) -> dict:
+    """Kennzahlen der vom Critic bevorzugten Aktion aus den Zeilen der Referenz, des Gegenwerts und aller anderen Fraktionen."""
+    missing = [column for column in _IMPLIED_COLUMNS if column not in ref.columns]
+    if missing:
+        raise ValueError(f"Die Tabelle hat die Spalten {_IMPLIED_COLUMNS} nur unvollständig (implied: {missing} fehlen)")
+    frames = [ref, *by_fraction.values()]
+    if not all(np.isfinite(f[[*_IMPLIED_COLUMNS, "goal_dx", "goal_dy"]].to_numpy(dtype=float)).all() for f in frames):
+        raise ValueError("Die Werte der bevorzugten Aktion (implied_*) oder die Subziele sind nicht endlich")
+    shift = np.hypot(low["implied_dx"] - ref["implied_dx"], low["implied_dy"] - ref["implied_dy"]).to_numpy(dtype=float)
+    delta = (low["implied_clear"] - ref["implied_clear"]).to_numpy(dtype=float)
+    gaps = np.concatenate([np.hypot(f["goal_dx"] - f["implied_dx"], f["goal_dy"] - f["implied_dy"]).to_numpy(dtype=float)
+                           for f in frames])
+    implied_shift = float(shift.mean())
+    return {
+        "implied_shift_m": implied_shift, "implied_delta_clear": float(delta.mean()), "policy_gap_m": float(gaps.mean()),
+        "responsiveness": shift_m / implied_shift if implied_shift != 0.0 else math.nan,
+    }
 
 
 def _critic_shift(ref: pd.DataFrame, low: pd.DataFrame) -> dict:

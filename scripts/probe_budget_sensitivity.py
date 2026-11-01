@@ -13,6 +13,16 @@ High-Levels für die tatsächlich gewählte Aktion bei jeder Budget-Eingabe abge
 die Spalten `qc_shift` und `qc_shift_rel`. Ohne den Schlüssel bleibt die Ausgabe wie bisher. Ein vorhandenes Ergebnis zählt nur
 als passend, wenn Regelwerte und Critic-Schalter übereinstimmen.
 
+Mit dem optionalen Regelschlüssel `implied: {grid_points: <ganze Zahl >= 2>}` (`configs/interaction_probe_rule.yaml`) wird an
+denselben Entscheidungen die Aktion bestimmt, die die Critics bei jeder Budget-Eingabe bevorzugen (Maximum von
+`min(Qr) - lambda * Qc` über ein Raster `grid_points` x `grid_points`). Das `lambda` jedes Laufs steht in dessen `summary.json`
+unter `multiplier_mean_last_fifth` (endlich und >= 0, sonst gilt der Lauf als fehlgeschlagen). Ergebnis-JSON und beide Tabellen
+tragen dann `implied_shift_m`, `implied_delta_clear`, `policy_gap_m` und `responsiveness` sowie `implied_lambda` und
+`implied_grid_points`. `responsiveness` ist `shift_m / implied_shift_m`; ist `implied_shift_m` genau 0 (zum Beispiel bei der
+Baseline), ist sie bewusst NaN: im JSON `null`, in der CSV ein leeres Feld. Bei den Zellen werden NaN-Läufe ausgelassen (hat eine
+Zelle keinen endlichen Wert, ist sie NaN). Ein vorhandenes Ergebnis zählt nur als passend, wenn auch `implied` und `lambda`
+übereinstimmen. Ohne den Schlüssel bleibt die Ausgabe wie bisher.
+
 Exit-Code 0: vollständig. Exit-Code 1: mindestens ein Lauf fehlgeschlagen (die übrigen werden trotzdem berechnet und in die
 Tabellen aufgenommen). Exit-Code 2: Abbruch (Regel oder Argumente unlesbar), es wird nichts geschrieben.
 """
@@ -26,6 +36,7 @@ import time
 import traceback
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -33,13 +44,15 @@ from chrl.analysis.hierarchy_checks import open_env
 from chrl.analysis.sweep_tables import t_interval
 from chrl.envs.sim_access import get_hazards
 from chrl.eval.budget_probe import (
-    PROBE_VERSION, _check_fractions, load_run_agent, probe_budget_input, read_run, summarize_probe)
+    PROBE_VERSION, _check_fractions, check_implied, load_run_agent, probe_budget_input, read_run, summarize_probe)
 
 DEFAULT_RULE = Path(__file__).resolve().parents[1] / "configs" / "budget_sensitivity_rule.yaml"
 RUNS_TABLE = "budget_probe_runs.csv"
 CELLS_TABLE = "budget_probe_cells.csv"
 METRICS = ("shift_m", "shift_rel", "delta_clear", "frac_positive")
 CRITIC_METRICS = ("qc_shift", "qc_shift_rel")  # nur bei `critic: true` in der Regel
+IMPLIED_METRICS = ("implied_shift_m", "implied_delta_clear", "policy_gap_m", "responsiveness")  # nur bei `implied` in der Regel
+IMPLIED_DEFAULT_GRID = 21  # nur als Platzhalter für `probe_budget_input`, wenn `implied` fehlt (dann ist `implied_lambda` None)
 # Diese Werte müssen zwischen Regel und gespeichertem Ergebnis übereinstimmen, sonst wird es nicht wiederverwendet.
 _RULE_KEYS = ("fractions", "reference_fraction", "low_fraction", "n_episodes", "seed_base")
 
@@ -66,12 +79,29 @@ def load_rule(path: Path) -> dict:
     critic = rule.get("critic", False)
     if not isinstance(critic, bool):
         raise ValueError(f"critic muss true oder false sein, ist {critic!r}")
+    implied = None
+    if "implied" in rule:
+        implied = rule["implied"]
+        if not isinstance(implied, dict) or set(implied) != {"grid_points"}:
+            raise ValueError(f"implied muss die Form {{grid_points: <ganze Zahl >= 2>}} haben, ist {implied!r}")
+        check_implied(0.0, implied["grid_points"])  # nur das Raster prüfen (lambda 0 ist gültig)
+        implied = {"grid_points": int(implied["grid_points"])}
     return {**rule, "fractions": fractions, "reference_fraction": float(rule["reference_fraction"]),
-            "low_fraction": float(rule["low_fraction"]), "critic": critic}
+            "low_fraction": float(rule["low_fraction"]), "critic": critic, "implied": implied}
 
 
 def _metrics(rule: dict) -> tuple[str, ...]:
-    return (*METRICS, *CRITIC_METRICS) if rule["critic"] else METRICS
+    return (*METRICS, *(CRITIC_METRICS if rule["critic"] else ()), *(IMPLIED_METRICS if rule["implied"] else ()))
+
+
+def _implied_lambda(run_dir: Path) -> float:
+    """`multiplier_mean_last_fifth` aus der `summary.json` des Laufs; fehlt es oder ist es nicht endlich und >= 0: `ValueError`."""
+    path = Path(run_dir) / "summary.json"
+    value = json.loads(path.read_text(encoding="utf-8")).get("multiplier_mean_last_fifth")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{path} nennt multiplier_mean_last_fifth nicht als endliche Zahl >= 0 (ist {value!r}); "
+                         "die Messung der bevorzugten Aktion braucht lambda")
+    return float(value)
 
 
 def _rule_values(rule: dict) -> dict:
@@ -91,8 +121,10 @@ def _read_result(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _stored_matches(stored: dict | None, rule: dict, run: dict) -> bool:
+def _stored_matches(stored: dict | None, rule: dict, run: dict, implied_lambda: float | None) -> bool:
     if stored is None or stored.get("probe_version") != PROBE_VERSION or bool(stored.get("critic", False)) != rule["critic"]:
+        return False
+    if stored.get("implied") != rule["implied"] or stored.get("implied_lambda") != implied_lambda:
         return False
     expected = {**_rule_values(rule), "model_sha256": run["model_sha256"], "use_budget": run["use_budget"],
                 "budget_floor": run["hiro_cfg"].budget_floor}
@@ -104,8 +136,9 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
     run = read_run(run_dir)
     if not run["use_budget"] and not include_baseline:
         return "baseline"
+    implied_lambda = _implied_lambda(run_dir) if rule["implied"] else None
     path = _result_path(out_dir, run_dir)
-    if not force and _stored_matches(_read_result(path), rule, run):
+    if not force and _stored_matches(_read_result(path), rule, run, implied_lambda):
         return "reused"
     env_cfg, hiro_cfg = run["env_cfg"], run["hiro_cfg"]
     owns_env = env is None
@@ -115,17 +148,22 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
         agent = load_run_agent(run_dir, run, env.observation_space.shape[0])
         _, counterfactual = probe_budget_input(
             agent, env, hiro_cfg.k, env_cfg["budget"], env_cfg["episode_len"], rule["n_episodes"], rule["seed_base"],
-            rule["fractions"], hazards_fn, with_critic=rule["critic"])
+            rule["fractions"], hazards_fn, with_critic=rule["critic"], implied_lambda=implied_lambda,
+            implied_grid=rule["implied"]["grid_points"] if rule["implied"] else IMPLIED_DEFAULT_GRID)
     finally:
         if owns_env:
             env.close()
     result = summarize_probe(counterfactual, hiro_cfg.goal_scale, rule)
     result["delta_clear_by_fraction"] = {f"{f:g}": v for f, v in result["delta_clear_by_fraction"].items()}
+    if math.isnan(result.get("responsiveness", 0.0)):
+        result["responsiveness"] = None  # NaN (implied_shift_m = 0) steht im JSON als null; die JSON-Datei erlaubt kein NaN
     record = {
         "probe_version": PROBE_VERSION, "run_id": Path(run_dir).name, "system": "chrl" if run["use_budget"] else "hiro_baseline",
         "use_budget": run["use_budget"], "budget": env_cfg["budget"], "episode_len": env_cfg["episode_len"],
         "seed": run["seed"], "k": hiro_cfg.k, "goal_scale": hiro_cfg.goal_scale, "budget_floor": hiro_cfg.budget_floor,
-        **_rule_values(rule), **({"critic": True} if rule["critic"] else {}), "model_sha256": run["model_sha256"], **result,
+        **_rule_values(rule), **({"critic": True} if rule["critic"] else {}),
+        **({"implied": rule["implied"], "implied_lambda": implied_lambda} if rule["implied"] else {}),
+        "model_sha256": run["model_sha256"], **result,
     }
     text = json.dumps(record, indent=2, allow_nan=False)  # vor dem Schreiben: nicht endliche Werte brechen ab
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -142,11 +180,14 @@ def _collect(out_dir: Path, rule: dict) -> pd.DataFrame:
         data = _read_result(path)
         if data is None or data.get("probe_version") != PROBE_VERSION or "run_id" not in data:
             ignored.append(path.name)
-        elif any(data.get(key) != value for key, value in _rule_values(rule).items())                 or bool(data.get("critic", False)) != rule["critic"]:
+        elif any(data.get(key) != value for key, value in _rule_values(rule).items()) \
+                or bool(data.get("critic", False)) != rule["critic"] or data.get("implied") != rule["implied"]:
             ignored.append(path.name)
         else:
-            flat = {k: v for k, v in data.items() if k != "delta_clear_by_fraction"}
+            flat = {k: v for k, v in data.items() if k not in ("delta_clear_by_fraction", "implied")}
             flat.update({f"delta_clear_at_{f}": v for f, v in data["delta_clear_by_fraction"].items()})
+            if rule["implied"]:
+                flat["implied_grid_points"] = data["implied"]["grid_points"]
             rows.append(flat)
     if ignored:
         print("Nicht in den Tabellen (andere Regelwerte, Version oder kein Ergebnis): " + ", ".join(ignored), file=sys.stderr)
@@ -158,8 +199,17 @@ def _cell_table(runs: pd.DataFrame, alpha: float, metrics=METRICS) -> pd.DataFra
     for (system, budget, episode_len), group in runs.groupby(["system", "budget", "episode_len"], sort=True):
         row = {"system": system, "budget": budget, "episode_len": episode_len, "n_runs": len(group)}
         for metric in metrics:
-            low, high = t_interval(group[metric].to_numpy(dtype=float), alpha)
-            row.update({metric: float(group[metric].mean()), f"{metric}_ci_t_low": low, f"{metric}_ci_t_high": high})
+            values = group[metric].to_numpy(dtype=float)
+            finite = values[np.isfinite(values)]  # nur `responsiveness` kann NaN sein (implied_shift_m = 0): ausgelassen
+            if len(finite) == len(values):
+                low, high = t_interval(values, alpha)
+                row.update({metric: float(group[metric].mean()), f"{metric}_ci_t_low": low, f"{metric}_ci_t_high": high})
+                continue
+            print(f"{system} B{budget:g} T{int(episode_len)}: {metric} ist in {len(values) - len(finite)} von {len(values)} "
+                  "Läufen NaN und fehlt in der Zelle", file=sys.stderr)
+            low, high = t_interval(finite, alpha) if len(finite) else (math.nan, math.nan)
+            row.update({metric: float(finite.mean()) if len(finite) else math.nan,
+                        f"{metric}_ci_t_low": low, f"{metric}_ci_t_high": high})
         rows.append(row)
     return pd.DataFrame(rows)
 
