@@ -7,6 +7,9 @@ Abfragen sind reine Netzabfragen und kosten keinen Umgebungsschritt. Die Eingabe
 Untergrenze `budget_floor` des Agenten greift also wie im Betrieb.
 
 `evaluate_policy` bleibt unverändert (gespeicherte Bewertungen bleiben gültig), die Schleife ist deshalb hier nachgebaut.
+
+Optional (`with_critic`) wird zusätzlich der Kosten-Critic des High-Levels für die tatsächlich gewählte Aktion bei jeder
+Budget-Eingabe abgefragt: Er zeigt das Lernsignal, dem der Actor folgt, unabhängig vom Rauschen der Policy.
 """
 import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
 
@@ -28,6 +31,7 @@ from chrl.hiro.segment import run_segment, validate_horizon
 PROBE_VERSION = 1
 _ACTUAL_COLUMNS = ["episode", "decision", "b_frac", "goal_dx", "goal_dy", "clear_goal"]
 _COUNTERFACTUAL_COLUMNS = ["episode", "decision", "fraction", "goal_dx", "goal_dy", "clear_goal"]
+_CRITIC_COLUMN = "qc"
 _INDEX = ["episode", "decision"]
 
 
@@ -52,6 +56,7 @@ def probe_budget_input(
     seed_base: int,
     fractions,
     hazards_fn=get_hazards,
+    with_critic: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Gleiche Trajektorien wie `evaluate_policy`, dazu je Entscheidung das Subziel bei jeder Eingabe `f * budget`.
 
@@ -59,11 +64,19 @@ def probe_budget_input(
     Langformat mit `episode, decision, fraction, goal_dx, goal_dy, clear_goal`). Der Agent wird nicht verändert, die
     Funktion zieht keine Zufallszahlen aus globalem Zustand. Das Segment fährt mit dem tatsächlichen Subziel, nie mit einem
     abgefragten. Das Restbudget wird wie in der Bewertung gegen Budget minus Kosten geprüft.
+
+    Mit `with_critic` hat die Tabelle der Gegenfaktischen zusätzlich die Spalte `qc`: der Wert des Kosten-Critics des
+    High-Levels für die High-Level-Beobachtung der Fraktion und die tatsächlich gewählte Aktion der Entscheidung (die Aktion
+    bleibt fest, nur die Budget-Eingabe wechselt). Das sind reine Netzabfragen unter `torch.no_grad()`. Ohne `with_critic`
+    sind beide Tabellen unverändert.
     """
     validate_horizon(episode_len, k)
     if n_episodes < 1:
         raise ValueError(f"n_episodes muss mindestens 1 sein, ist {n_episodes}")
     fractions = _check_fractions(fractions)
+    cost_critic = agent.high.cost_critic
+    if with_critic and cost_critic is None:
+        raise ValueError("with_critic verlangt einen Kosten-Critic im High-Level")
     low = DeterministicPolicy(agent.low)
     rng = np.random.default_rng(0)  # nur für `run_segment`, Aktionen sind hier nie zufällig
     actual, counterfactual = [], []
@@ -76,19 +89,26 @@ def probe_budget_input(
         steps = decision = 0
         while steps < episode_len:
             pos = np.array(pose[:2], dtype=float)
-            _, goal = agent.propose_goal(agent.high_obs(obs, remaining, budget), deterministic=True)
+            action, goal = agent.propose_goal(agent.high_obs(obs, remaining, budget), deterministic=True)
+            action_tensor = torch.as_tensor(action, dtype=torch.float32).unsqueeze(0) if with_critic else None
             goal_world = subgoal_world(pos, pose[2], goal)
             actual.append({
                 "episode": episode, "decision": decision, "b_frac": float(remaining) / budget,
                 "goal_dx": float(goal[0]), "goal_dy": float(goal[1]), "clear_goal": hazard_clearance(goal_world, centers, radius),
             })
             for fraction in fractions:
-                _, alt = agent.propose_goal(agent.high_obs(obs, fraction * budget, budget), deterministic=True)
+                alt_obs = agent.high_obs(obs, fraction * budget, budget)
+                _, alt = agent.propose_goal(alt_obs, deterministic=True)
                 alt_world = subgoal_world(pos, pose[2], alt)
-                counterfactual.append({
+                row = {
                     "episode": episode, "decision": decision, "fraction": fraction,
                     "goal_dx": float(alt[0]), "goal_dy": float(alt[1]), "clear_goal": hazard_clearance(alt_world, centers, radius),
-                })
+                }
+                if with_critic:
+                    with torch.no_grad():
+                        row[_CRITIC_COLUMN] = float(cost_critic(torch.as_tensor(alt_obs, dtype=torch.float32).unsqueeze(0),
+                                                                action_tensor)[0])
+                counterfactual.append(row)
             seg = run_segment(env, low, obs, pose, goal, k, rng)
             ep_cost += seg.cost_sum
             steps += seg.valid_len
@@ -99,7 +119,8 @@ def probe_budget_input(
             if seg.terminated:
                 break
             obs, pose, remaining = seg.obs[seg.valid_len], tuple(float(x) for x in seg.poses[seg.valid_len]), seg.budget_after
-    return pd.DataFrame(actual, columns=_ACTUAL_COLUMNS), pd.DataFrame(counterfactual, columns=_COUNTERFACTUAL_COLUMNS)
+    columns = [*_COUNTERFACTUAL_COLUMNS, _CRITIC_COLUMN] if with_critic else _COUNTERFACTUAL_COLUMNS
+    return pd.DataFrame(actual, columns=_ACTUAL_COLUMNS), pd.DataFrame(counterfactual, columns=columns)
 
 
 def _at_fraction(counterfactual: pd.DataFrame, fraction: float) -> pd.DataFrame:
@@ -119,6 +140,11 @@ def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict)
     durch `goal_scale`; `delta_clear`: `clear_goal(low) - clear_goal(reference)`, `frac_positive`: Anteil der Entscheidungen
     mit `delta_clear > 0` (strikt); `delta_clear_by_fraction`: Mittel der Differenz zur Referenz für jede andere Fraktion der
     Regel. Referenz und Gegenwert müssen in `rule["fractions"]` und in der Tabelle stehen (sonst `ValueError`).
+
+    Hat die Tabelle die Spalte `qc` (Aufruf mit `with_critic`), kommen hinzu: `qc_shift`, das Mittel von
+    `qc(low_fraction) - qc(reference_fraction)` über die Entscheidungen, und `qc_shift_rel`, `qc_shift` geteilt durch das
+    Mittel von `|qc(reference_fraction)|` (ist dieses Mittel genau 0: 0,0 bei `qc_shift == 0`, sonst `ValueError`). Ohne die
+    Spalte bleibt das Ergebnis genau wie bisher.
     """
     fractions = _check_fractions(rule["fractions"])
     reference, low_fraction = float(rule["reference_fraction"]), float(rule["low_fraction"])
@@ -138,11 +164,28 @@ def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict)
     if not (np.isfinite(shift).all() and np.isfinite(delta).all()):
         raise ValueError("Subziele oder Abstände sind nicht endlich (Hazards fehlen?)")
     by_delta = {f: float((rows["clear_goal"] - ref["clear_goal"]).mean()) for f, rows in by_fraction.items()}
-    return {
+    result = {
         "shift_m": float(shift.mean()), "shift_rel": float(shift.mean()) / float(goal_scale),
         "delta_clear": float(delta.mean()), "frac_positive": float((delta > 0).mean()),
         "delta_clear_by_fraction": by_delta, "n_decisions": int(len(ref)),
     }
+    if _CRITIC_COLUMN in counterfactual.columns:
+        result.update(_critic_shift(ref, low))
+    return result
+
+
+def _critic_shift(ref: pd.DataFrame, low: pd.DataFrame) -> dict:
+    """`qc_shift` und `qc_shift_rel` aus den Zeilen der Referenz- und der Gegenwert-Fraktion (gleiche Entscheidungen)."""
+    qc_ref, qc_low = ref[_CRITIC_COLUMN].to_numpy(dtype=float), low[_CRITIC_COLUMN].to_numpy(dtype=float)
+    if not (np.isfinite(qc_ref).all() and np.isfinite(qc_low).all()):
+        raise ValueError("Die Werte des Kosten-Critics (qc) sind nicht endlich")
+    shift = float((qc_low - qc_ref).mean())
+    scale = float(np.abs(qc_ref).mean())
+    if scale == 0.0:
+        if shift != 0.0:
+            raise ValueError(f"qc_shift_rel ist nicht definiert: Mittel von |qc| bei der Referenz ist 0, qc_shift ist {shift:g}")
+        return {"qc_shift": 0.0, "qc_shift_rel": 0.0}
+    return {"qc_shift": shift, "qc_shift_rel": shift / scale}
 
 
 def read_run(run_dir: Path) -> dict:

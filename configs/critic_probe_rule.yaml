@@ -1,0 +1,20 @@
+# Regel der Critic-Messung (Protokoll Eintrag 56, festgelegt 2026-11-01 vor der Anwendung auf Modelle).
+# Gleiche Fraktionen, Episoden und Seeds wie budget_sensitivity_rule.yaml, zusätzlich wird der Kosten-Critic des High-Levels für
+# die tatsächlich gewählte Aktion bei jeder Budget-Eingabe abgefragt.
+# VORHERSAGE (vorab): Bei den vorhandenen CHRL-Läufen des Hauptsweeps (erwartete Kosten als Lernsignal) ist das t-Intervall des
+# Mittels von qc_shift über die Seeds nicht von 0 verschieden; bei Läufen mit dem Überschreitungssignal (Folgeexperiment, Plan 4)
+# liegt es über 0. Ergänzend und explorativ, ändert keines der vorab festgelegten Urteile.
+# Zusätzliche Kennzahlen je Lauf (Mittel über alle Entscheidungen aller Episoden):
+#   qc_shift      Qc(low_fraction) - Qc(reference_fraction) bei fester, tatsächlich gewählter High-Level-Aktion
+#   qc_shift_rel  qc_shift geteilt durch das Mittel von |Qc(reference_fraction)|
+# Je Zelle: Mittel über die Seeds mit t-Intervall (wie die übrigen Kennzahlen).
+critic: true
+system: chrl
+fractions: [1.0, 0.75, 0.5, 0.25, 0.0]
+reference_fraction: 1.0
+low_fraction: 0.0
+n_episodes: 20
+seed_base: 1000000
+alpha: 0.05
+main_cell: {budget: 25, episode_len: 1000}
+expected_direction: positive

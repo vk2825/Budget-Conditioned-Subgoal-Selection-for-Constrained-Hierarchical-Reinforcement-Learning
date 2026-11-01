@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 import torch
 import yaml
+from torch import nn
 
 from chrl.analysis.sweep_tables import t_interval
 from chrl.eval.budget_probe import probe_budget_input, summarize_probe
@@ -25,6 +26,7 @@ FRACTIONS = [1.0, 0.8, 0.0]
 RULE = {"fractions": FRACTIONS, "reference_fraction": 1.0, "low_fraction": 0.0}
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "probe_budget_sensitivity.py"
 REAL_RULE = Path(__file__).resolve().parents[1] / "configs" / "budget_sensitivity_rule.yaml"
+CRITIC_RULE = Path(__file__).resolve().parents[1] / "configs" / "critic_probe_rule.yaml"
 GOAL_COLUMNS = ["episode", "decision", "goal_dx", "goal_dy", "clear_goal"]
 
 
@@ -163,6 +165,103 @@ def test_probe_rejects_invalid_arguments():
         _probe(_sensitive(), fractions=[])
 
 
+# ----- Critic-Messung (with_critic) -----
+
+def _linear_cost_critic(agent: HiroAgent, budget_weight: float, action_weight: float = 3.0, bias: float = 0.5) -> HiroAgent:
+    """Setzt den Kosten-Critic des High-Levels auf eine lineare Funktion; Eingang = [Beobachtung, b_t/B (nur CHRL), Aktion (2)]."""
+    net = nn.Linear(OBS_DIM + int(agent.use_budget) + 2, 1)
+    with torch.no_grad():
+        net.weight.zero_()
+        net.weight[0, -2] = action_weight  # erste Aktionsdimension
+        if agent.use_budget:
+            net.weight[0, OBS_DIM] = budget_weight  # Spalte b_t/B
+        net.bias.fill_(bias)
+    agent.high.cost_critic.net = net
+    return agent
+
+
+def _probe_critic(agent, n_episodes=3, fractions=FRACTIONS):
+    env = FakeEvalEnv(cost=1.0, budget=25.0, episode_len=10)
+    return probe_budget_input(agent, env, K, 25.0, 10, n_episodes, 1_000_000, fractions, hazards_fn=_hazards, with_critic=True)
+
+
+def test_critic_off_is_unchanged():
+    agent = _sensitive()
+    plain = _probe(agent)
+    off = probe_budget_input(agent, FakeEvalEnv(cost=1.0, budget=25.0, episode_len=10), K, 25.0, 10, 3, 1_000_000, FRACTIONS,
+                             hazards_fn=_hazards, with_critic=False)
+    for a, b in zip(plain, off):
+        pd.testing.assert_frame_equal(a, b)
+    assert "qc" not in plain[1].columns
+    with_critic = _probe_critic(agent)
+    pd.testing.assert_frame_equal(plain[0], with_critic[0])  # die tatsächlichen Entscheidungen bleiben gleich
+    pd.testing.assert_frame_equal(plain[1], with_critic[1].drop(columns="qc"))  # Subziele und Reihenfolge unverändert
+    assert list(with_critic[1].columns) == [*plain[1].columns, "qc"]
+
+
+def test_baseline_qc_shift_is_zero():
+    agent = _agent(use_budget=False)
+    _, counterfactual = _probe_critic(agent)
+    assert (counterfactual.groupby(["episode", "decision"])["qc"].nunique() == 1).all()  # gleiche Eingabe, gleicher Wert
+    result = summarize_probe(counterfactual, goal_scale=HIRO.goal_scale, rule=RULE)
+    assert result["qc_shift"] == 0.0 and result["qc_shift_rel"] == 0.0
+
+
+def test_chrl_qc_shift_hand_calculation():
+    # Qc = 0.5 + 3 * a0 - 2 * (b_t/B): beim Wechsel von 1,0 auf 0,0 steigt Qc um genau 2, die Aktion a0 hebt sich heraus
+    agent = _linear_cost_critic(_sensitive(), budget_weight=-2.0)
+    _, counterfactual = _probe_critic(agent)
+    result = summarize_probe(counterfactual, goal_scale=HIRO.goal_scale, rule=RULE)
+    assert result["qc_shift"] == pytest.approx(2.0, abs=1e-5)  # positiv: weniger Budget, höherer Kostenwert
+    ref = counterfactual[counterfactual["fraction"] == 1.0]["qc"].to_numpy()
+    assert result["qc_shift_rel"] == pytest.approx(2.0 / np.abs(ref).mean(), rel=1e-5)
+    mid = counterfactual[np.isclose(counterfactual["fraction"], 0.8)]["qc"].to_numpy()
+    assert (mid - ref) == pytest.approx(0.4, abs=1e-5)  # Fraktion 0,8: -2 * (0,8 - 1,0)
+    # mit dem Gewicht +2 kehrt sich das Vorzeichen um
+    flipped = _linear_cost_critic(_sensitive(), budget_weight=+2.0)
+    assert summarize_probe(_probe_critic(flipped)[1], HIRO.goal_scale, RULE)["qc_shift"] == pytest.approx(-2.0, abs=1e-5)
+
+
+def test_the_critic_is_asked_with_the_actual_action_and_the_high_obs_of_each_fraction():
+    agent = _sensitive()
+    seen = []
+    real = agent.high.cost_critic
+
+    class Spy(nn.Module):
+        def forward(self, obs, act):
+            seen.append((obs.detach().clone(), act.detach().clone(), torch.is_grad_enabled()))
+            return real(obs, act)
+
+    agent.high.cost_critic = Spy()
+    _, counterfactual = _probe_critic(agent, n_episodes=1, fractions=[1.0, 0.5, 0.0])
+    assert len(seen) == len(counterfactual) == 2 * 3  # eine Abfrage je Entscheidung und Fraktion, keine weiteren
+    assert not any(grad for _, _, grad in seen)  # unter no_grad
+    obs0 = np.zeros(OBS_DIM, dtype=np.float32)  # Beobachtung der Fake-Umgebung nach dem Reset
+    a_actual = agent.high.act(agent.high_obs(obs0, 25.0, 25.0), deterministic=True)
+    for (obs, act, _), fraction in zip(seen[:3], (1.0, 0.5, 0.0)):
+        assert obs.shape == (1, OBS_DIM + 1) and obs[0, -1].item() == pytest.approx(fraction)
+        assert np.allclose(act[0].numpy(), a_actual, atol=1e-6)  # immer dieselbe, tatsächlich gewählte Aktion
+
+
+def test_the_critic_query_respects_the_budget_floor_and_costs_no_environment_steps():
+    class CountingEnv(FakeEvalEnv):
+        steps = 0
+
+        def step(self, action):
+            type(self).steps += 1
+            return super().step(action)
+
+    hiro = dataclasses.replace(HIRO, budget_floor=0.5)
+    agent = _linear_cost_critic(_sensitive(hiro), budget_weight=-2.0)
+    CountingEnv.steps = 0
+    _, counterfactual = probe_budget_input(agent, CountingEnv(cost=1.0), K, 25.0, 10, 2, 0, [1.0, 0.5, 0.0], hazards_fn=_hazards,
+                                           with_critic=True)
+    assert CountingEnv.steps == 2 * 10
+    first = counterfactual[(counterfactual["episode"] == 0) & (counterfactual["decision"] == 0)].set_index("fraction")["qc"]
+    assert first.loc[0.0] == pytest.approx(first.loc[0.5], abs=1e-6)  # unterhalb der Untergrenze dieselbe Eingabe
+    assert first.loc[0.0] - first.loc[1.0] == pytest.approx(1.0, abs=1e-5)  # -2 * (0,5 - 1,0)
+
+
 # ----- summarize_probe -----
 
 def _table():
@@ -210,6 +309,41 @@ def test_summarize_probe_needs_the_fractions_in_the_table():
     table = _table()[lambda df: df["fraction"] != 0.0]
     rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
     with pytest.raises(ValueError, match="fraction"):
+        summarize_probe(table, goal_scale=3.0, rule=rule)
+
+
+def test_summarize_probe_without_a_qc_column_has_exactly_the_old_keys():
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    assert set(summarize_probe(_table(), goal_scale=3.0, rule=rule)) == {
+        "shift_m", "shift_rel", "delta_clear", "frac_positive", "delta_clear_by_fraction", "n_decisions"}
+
+
+def test_summarize_probe_qc_matches_a_hand_calculation():
+    table = _table()
+    table["qc"] = [2.0, 3.0, 4.0, -1.0, -0.5, 1.0]  # Entscheidung 0: Referenz 2, Gegenwert 4; Entscheidung 1: -1 und 1
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    result = summarize_probe(table, goal_scale=3.0, rule=rule)
+    assert result["qc_shift"] == pytest.approx(2.0)  # Mittel von (4 - 2) und (1 - (-1))
+    assert result["qc_shift_rel"] == pytest.approx(2.0 / 1.5)  # Mittel von |2| und |-1| ist 1,5
+    assert result["shift_m"] == pytest.approx(1.5)  # die übrigen Kennzahlen bleiben
+
+
+def test_summarize_probe_qc_relative_shift_with_a_zero_reference_critic():
+    table = _table()
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    table["qc"] = 0.0
+    result = summarize_probe(table, goal_scale=3.0, rule=rule)
+    assert result["qc_shift"] == 0.0 and result["qc_shift_rel"] == 0.0
+    table["qc"] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]  # Referenz überall 0, aber Verschiebung 1: kein sinnvoller Anteil
+    with pytest.raises(ValueError, match="qc"):
+        summarize_probe(table, goal_scale=3.0, rule=rule)
+
+
+def test_summarize_probe_rejects_a_non_finite_qc():
+    table = _table()
+    table["qc"] = [1.0, 1.0, np.nan, 1.0, 1.0, 1.0]
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    with pytest.raises(ValueError, match="qc"):
         summarize_probe(table, goal_scale=3.0, rule=rule)
 
 
@@ -394,6 +528,72 @@ def test_the_shipped_rule_is_accepted_by_the_script(tmp_path, script, three_chrl
     assert _call(script, *_args(runs[:1], REAL_RULE, out)) == 0
     stored = json.loads((out / f"{runs[0].name}.json").read_text(encoding="utf-8"))
     assert stored["n_episodes"] == 20 and stored["seed_base"] == 1_000_000 and len(stored["fractions"]) == 5
+
+
+def test_script_critic_columns_only_with_rule_key(tmp_path, script, three_chrl_and_a_baseline):
+    runs, baseline = three_chrl_and_a_baseline
+    out_plain, out_critic = tmp_path / "plain", tmp_path / "critic"
+    # ohne `critic: true` (Regel ohne den Schlüssel) keine qc-Spalten, weder im JSON noch in den Tabellen
+    assert _call(script, *_args([*runs, baseline], _rule_file(tmp_path / "plain.yaml"), out_plain, "--include-baseline")) == 0
+    for path in [*out_plain.glob("*.json"), out_plain / "budget_probe_runs.csv", out_plain / "budget_probe_cells.csv"]:
+        assert "qc" not in path.read_text(encoding="utf-8")
+    # mit `critic: true` in der Regel (die ausgelieferte Regel prüft ein eigener Test)
+    rule = _rule_file(tmp_path / "critic.yaml", critic=True)
+    assert _call(script, *_args([*runs, baseline], rule, out_critic, "--include-baseline")) == 0
+    stored = json.loads((out_critic / f"{runs[1].name}.json").read_text(encoding="utf-8"))
+    assert "qc_shift" in stored and "qc_shift_rel" in stored and np.isfinite([stored["qc_shift"], stored["qc_shift_rel"]]).all()
+    control = json.loads((out_critic / f"{baseline.name}.json").read_text(encoding="utf-8"))
+    assert control["qc_shift"] == 0.0 and control["qc_shift_rel"] == 0.0
+    table = pd.read_csv(out_critic / "budget_probe_runs.csv")
+    assert {"qc_shift", "qc_shift_rel"} <= set(table.columns)
+    cells = pd.read_csv(out_critic / "budget_probe_cells.csv").set_index("system")
+    values = [json.loads((out_critic / f"{run.name}.json").read_text(encoding="utf-8")) for run in runs]
+    for metric in ("qc_shift", "qc_shift_rel"):
+        series = [v[metric] for v in values]
+        low, high = t_interval(series, 0.05)
+        assert cells.loc["chrl", metric] == pytest.approx(np.mean(series))
+        assert cells.loc["chrl", f"{metric}_ci_t_low"] == pytest.approx(low)
+        assert cells.loc["chrl", f"{metric}_ci_t_high"] == pytest.approx(high)
+    # die Subziel-Kennzahlen sind mit und ohne Critic-Abfrage gleich
+    plain = pd.read_csv(out_plain / "budget_probe_runs.csv")
+    for metric in ("shift_m", "shift_rel", "delta_clear", "frac_positive"):
+        assert plain[metric].tolist() == pytest.approx(table[metric].tolist())
+
+
+def test_script_recomputes_a_result_without_qc_columns_under_a_critic_rule_and_ignores_it_in_the_tables(tmp_path, script,
+                                                                                                          three_chrl_and_a_baseline, monkeypatch):
+    runs, _ = three_chrl_and_a_baseline
+    out = tmp_path / "out"
+    plain_rule, critic_rule = _rule_file(tmp_path / "plain.yaml"), _rule_file(tmp_path / "critic.yaml", critic=True)
+    calls = []
+    real = script.probe_budget_input
+    monkeypatch.setattr(script, "probe_budget_input", lambda *a, **k: (calls.append(k.get("with_critic")), real(*a, **k))[1])
+    assert _call(script, *_args(runs[:1], plain_rule, out)) == 0 and calls == [False]
+    assert _call(script, *_args(runs[:1], critic_rule, out)) == 0 and calls == [False, True]  # JSON ohne qc: neu gerechnet
+    assert "qc_shift" in json.loads((out / f"{runs[0].name}.json").read_text(encoding="utf-8"))
+    assert _call(script, *_args(runs[:1], critic_rule, out)) == 0 and calls == [False, True]  # passend: übersprungen
+    assert _call(script, *_args(runs[:1], plain_rule, out)) == 0 and calls == [False, True, False]  # umgekehrt wieder neu
+    assert "qc_shift" not in json.loads((out / f"{runs[0].name}.json").read_text(encoding="utf-8"))
+    assert "qc_shift" not in pd.read_csv(out / "budget_probe_runs.csv").columns
+
+
+def test_the_shipped_critic_rule_has_the_values_of_the_probe_rule_plus_the_critic_flag(tmp_path, script, three_chrl_and_a_baseline):
+    base = yaml.safe_load(REAL_RULE.read_text(encoding="utf-8"))
+    critic = yaml.safe_load(CRITIC_RULE.read_text(encoding="utf-8"))
+    assert critic == {**base, "critic": True}
+    assert "VORHERSAGE" in CRITIC_RULE.read_text(encoding="utf-8")  # die Vorhersage steht vor der Anwendung in der Regel
+    runs, _ = three_chrl_and_a_baseline
+    assert _call(script, *_args(runs[:1], CRITIC_RULE, tmp_path / "out")) == 0
+    stored = json.loads((tmp_path / "out" / f"{runs[0].name}.json").read_text(encoding="utf-8"))
+    assert stored["n_episodes"] == 20 and "qc_shift" in stored
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_a_critic_flag_that_is_not_a_boolean_aborts_with_two(tmp_path, script, three_chrl_and_a_baseline, value):
+    runs, _ = three_chrl_and_a_baseline
+    rule, out = _rule_file(tmp_path / "rule.yaml", critic=value), tmp_path / "out"
+    assert _call(script, *_args(runs, rule, out)) == 2
+    assert not out.exists()
 
 
 def test_script_runs_torch_with_one_thread(script, monkeypatch):

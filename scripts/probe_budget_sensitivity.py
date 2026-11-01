@@ -8,6 +8,11 @@ Modell) wird übersprungen, `--force` rechnet neu. Am Ende entstehen aus allen p
 `budget_probe_runs.csv` (eine Zeile je Lauf) und `budget_probe_cells.csv` (je System und Zelle Mittel über die Seeds mit
 t-Intervall) sowie eine Übersicht auf stdout, die Hauptzelle zuerst.
 
+Mit dem optionalen Regelschlüssel `critic: true` (`configs/critic_probe_rule.yaml`) wird zusätzlich der Kosten-Critic des
+High-Levels für die tatsächlich gewählte Aktion bei jeder Budget-Eingabe abgefragt; Ergebnis-JSON und beide Tabellen tragen dann
+die Spalten `qc_shift` und `qc_shift_rel`. Ohne den Schlüssel bleibt die Ausgabe wie bisher. Ein vorhandenes Ergebnis zählt nur
+als passend, wenn Regelwerte und Critic-Schalter übereinstimmen.
+
 Exit-Code 0: vollständig. Exit-Code 1: mindestens ein Lauf fehlgeschlagen (die übrigen werden trotzdem berechnet und in die
 Tabellen aufgenommen). Exit-Code 2: Abbruch (Regel oder Argumente unlesbar), es wird nichts geschrieben.
 """
@@ -34,6 +39,7 @@ DEFAULT_RULE = Path(__file__).resolve().parents[1] / "configs" / "budget_sensiti
 RUNS_TABLE = "budget_probe_runs.csv"
 CELLS_TABLE = "budget_probe_cells.csv"
 METRICS = ("shift_m", "shift_rel", "delta_clear", "frac_positive")
+CRITIC_METRICS = ("qc_shift", "qc_shift_rel")  # nur bei `critic: true` in der Regel
 # Diese Werte müssen zwischen Regel und gespeichertem Ergebnis übereinstimmen, sonst wird es nicht wiederverwendet.
 _RULE_KEYS = ("fractions", "reference_fraction", "low_fraction", "n_episodes", "seed_base")
 
@@ -57,8 +63,15 @@ def load_rule(path: Path) -> dict:
         raise ValueError(f"n_episodes muss mindestens 1 sein, ist {rule['n_episodes']}")
     if not (isinstance(rule["alpha"], (int, float)) and 0 < rule["alpha"] < 1):
         raise ValueError(f"alpha muss zwischen 0 und 1 liegen, ist {rule['alpha']!r}")
+    critic = rule.get("critic", False)
+    if not isinstance(critic, bool):
+        raise ValueError(f"critic muss true oder false sein, ist {critic!r}")
     return {**rule, "fractions": fractions, "reference_fraction": float(rule["reference_fraction"]),
-            "low_fraction": float(rule["low_fraction"])}
+            "low_fraction": float(rule["low_fraction"]), "critic": critic}
+
+
+def _metrics(rule: dict) -> tuple[str, ...]:
+    return (*METRICS, *CRITIC_METRICS) if rule["critic"] else METRICS
 
 
 def _rule_values(rule: dict) -> dict:
@@ -79,7 +92,7 @@ def _read_result(path: Path) -> dict | None:
 
 
 def _stored_matches(stored: dict | None, rule: dict, run: dict) -> bool:
-    if stored is None or stored.get("probe_version") != PROBE_VERSION:
+    if stored is None or stored.get("probe_version") != PROBE_VERSION or bool(stored.get("critic", False)) != rule["critic"]:
         return False
     expected = {**_rule_values(rule), "model_sha256": run["model_sha256"], "use_budget": run["use_budget"],
                 "budget_floor": run["hiro_cfg"].budget_floor}
@@ -102,7 +115,7 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
         agent = load_run_agent(run_dir, run, env.observation_space.shape[0])
         _, counterfactual = probe_budget_input(
             agent, env, hiro_cfg.k, env_cfg["budget"], env_cfg["episode_len"], rule["n_episodes"], rule["seed_base"],
-            rule["fractions"], hazards_fn)
+            rule["fractions"], hazards_fn, with_critic=rule["critic"])
     finally:
         if owns_env:
             env.close()
@@ -112,7 +125,7 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
         "probe_version": PROBE_VERSION, "run_id": Path(run_dir).name, "system": "chrl" if run["use_budget"] else "hiro_baseline",
         "use_budget": run["use_budget"], "budget": env_cfg["budget"], "episode_len": env_cfg["episode_len"],
         "seed": run["seed"], "k": hiro_cfg.k, "goal_scale": hiro_cfg.goal_scale, "budget_floor": hiro_cfg.budget_floor,
-        **_rule_values(rule), "model_sha256": run["model_sha256"], **result,
+        **_rule_values(rule), **({"critic": True} if rule["critic"] else {}), "model_sha256": run["model_sha256"], **result,
     }
     text = json.dumps(record, indent=2, allow_nan=False)  # vor dem Schreiben: nicht endliche Werte brechen ab
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -129,7 +142,7 @@ def _collect(out_dir: Path, rule: dict) -> pd.DataFrame:
         data = _read_result(path)
         if data is None or data.get("probe_version") != PROBE_VERSION or "run_id" not in data:
             ignored.append(path.name)
-        elif any(data.get(key) != value for key, value in _rule_values(rule).items()):
+        elif any(data.get(key) != value for key, value in _rule_values(rule).items())                 or bool(data.get("critic", False)) != rule["critic"]:
             ignored.append(path.name)
         else:
             flat = {k: v for k, v in data.items() if k != "delta_clear_by_fraction"}
@@ -140,18 +153,18 @@ def _collect(out_dir: Path, rule: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _cell_table(runs: pd.DataFrame, alpha: float) -> pd.DataFrame:
+def _cell_table(runs: pd.DataFrame, alpha: float, metrics=METRICS) -> pd.DataFrame:
     rows = []
     for (system, budget, episode_len), group in runs.groupby(["system", "budget", "episode_len"], sort=True):
         row = {"system": system, "budget": budget, "episode_len": episode_len, "n_runs": len(group)}
-        for metric in METRICS:
+        for metric in metrics:
             low, high = t_interval(group[metric].to_numpy(dtype=float), alpha)
             row.update({metric: float(group[metric].mean()), f"{metric}_ci_t_low": low, f"{metric}_ci_t_high": high})
         rows.append(row)
     return pd.DataFrame(rows)
 
 
-def _overview(cells: pd.DataFrame, main_cell: dict | None) -> str:
+def _overview(cells: pd.DataFrame, main_cell: dict | None, metrics=METRICS) -> str:
     def is_main(row) -> bool:
         return bool(main_cell) and math.isclose(row["budget"], float(main_cell["budget"])) \
             and int(row["episode_len"]) == int(main_cell["episode_len"])
@@ -163,7 +176,7 @@ def _overview(cells: pd.DataFrame, main_cell: dict | None) -> str:
         row = cells.iloc[i]
         lines.append(f"{'Hauptzelle ' if is_main(row) else ''}{row['system']} B{row['budget']:g} T{int(row['episode_len'])} "
                      f"({int(row['n_runs'])} Läufe)")
-        for metric in METRICS:
+        for metric in metrics:
             lines.append(f"    {metric:<14} {row[metric]:9.4f}   [{row[f'{metric}_ci_t_low']:.4f}, {row[f'{metric}_ci_t_high']:.4f}]")
     return "\n".join(lines)
 
@@ -204,10 +217,10 @@ def main(argv=None, env=None, hazards_fn=get_hazards) -> int:
         print("Keine Ergebnisse für die Tabellen vorhanden.")
     else:
         runs = runs.sort_values(["system", "budget", "episode_len", "seed"]).reset_index(drop=True)
-        cells = _cell_table(runs, float(rule["alpha"]))
+        cells = _cell_table(runs, float(rule["alpha"]), _metrics(rule))
         runs.to_csv(args.out_dir / RUNS_TABLE, index=False)
         cells.to_csv(args.out_dir / CELLS_TABLE, index=False)
-        print(_overview(cells, rule.get("main_cell")))
+        print(_overview(cells, rule.get("main_cell"), _metrics(rule)))
     if failed:
         print("Nicht berechnet: " + ", ".join(str(run_dir) for run_dir in failed), file=sys.stderr)
         return 1
