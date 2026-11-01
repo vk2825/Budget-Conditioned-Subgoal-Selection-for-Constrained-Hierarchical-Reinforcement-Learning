@@ -32,6 +32,11 @@ class Segment:
     def cost_sum(self) -> float:
         return float(self.costs.sum())
 
+    @property
+    def overshoot(self) -> float:
+        """Anteil des Segments an der Episodenüberschreitung max(0, C - B); aus dem echten Restbudget, nicht der Netzeingabe."""
+        return max(0.0, -self.budget_after) - max(0.0, -self.budget_before)
+
 
 def validate_horizon(episode_len: int, k: int) -> None:
     """`k` muss die Episodenlänge teilen, sonst enden Segmente nicht mit der Episode."""

@@ -1,6 +1,6 @@
 """Einstellungen der Hierarchie (Subziel-Intervall, Zielbereich, Relabeling)."""
 import math
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from chrl.agents.config import coerce
@@ -21,9 +21,34 @@ class HiroConfig:
     # Eingabe des Netzes; die Auswertung (RQ3) nutzt weiter das echte Restbudget der Umgebung. Fehlt der Schlüssel (ältere
     # Konfigurationen, ältere hiro_config.json), gilt None.
     budget_floor: float | None = None
+    # Lernsignal der Kosten im High-Level. "expected": Segmentkosten, Multiplikator gegen das Budget B (bisheriges Verhalten).
+    # "overshoot": nur Kosten über dem Budget zählen (Segmentanteil der Episodenüberschreitung max(0, C - B)); der Multiplikator
+    # vergleicht die mittlere Episodenüberschreitung mit overshoot_limit_frac * B. Fehlen die Schlüssel, gilt "expected".
+    cost_signal: str = "expected"
+    overshoot_limit_frac: float | None = None
+
+    def __post_init__(self):
+        if self.cost_signal not in _COST_SIGNALS:
+            raise ValueError(f"Hierarchie-Konfiguration: cost_signal={self.cost_signal!r} muss eines von {_COST_SIGNALS} sein")
+        frac = self.overshoot_limit_frac
+        if self.cost_signal == "overshoot" and frac is None:
+            raise ValueError("Hierarchie-Konfiguration: cost_signal=overshoot braucht overshoot_limit_frac")
+        if frac is not None and not (math.isfinite(frac) and frac > 0):
+            raise ValueError(f"Hierarchie-Konfiguration: overshoot_limit_frac={frac} muss eine endliche Zahl > 0 sein (oder fehlen)")
+
+    def to_dict(self) -> dict:
+        """Wie `dataclasses.asdict`, aber ohne die Schlüssel des Kostensignals, solange sie Standardwerte haben.
+
+        Der Fingerabdruck (`config_hash`) und `hiro_config.json` älterer und laufender Läufe bleiben so unverändert.
+        """
+        data = asdict(self)
+        if self.cost_signal == "expected" and self.overshoot_limit_frac is None:
+            del data["cost_signal"], data["overshoot_limit_frac"]
+        return data
 
 
-_OPTIONAL = ("budget_floor",)
+_OPTIONAL = ("budget_floor", "cost_signal", "overshoot_limit_frac")
+_COST_SIGNALS = ("expected", "overshoot")
 
 
 def _read_floor(value) -> float | None:
@@ -46,4 +71,8 @@ def load_hiro_config(path: Path, overrides: dict | None = None) -> HiroConfig:
     for name, (low, inclusive) in _RANGES.items():
         if values[name] < low or (values[name] == low and not inclusive):
             raise ValueError(f"Hierarchie-Konfiguration: {name}={values[name]} liegt außerhalb des erlaubten Bereichs")
-    return HiroConfig(**values, budget_floor=_read_floor(raw.get("budget_floor")))
+    frac = raw.get("overshoot_limit_frac")
+    return HiroConfig(
+        **values, budget_floor=_read_floor(raw.get("budget_floor")),
+        cost_signal=coerce("cost_signal", raw.get("cost_signal", "expected"), str),
+        overshoot_limit_frac=None if frac is None else coerce("overshoot_limit_frac", frac, float))

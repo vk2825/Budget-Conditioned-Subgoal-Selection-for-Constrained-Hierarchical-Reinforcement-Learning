@@ -73,7 +73,7 @@ def summarize_progress(progress_csv: Path, budget: float) -> dict:
     tail = df.tail(k)
     total_steps = float(df["TotalEnvSteps"].iloc[-1])
     wall_s = float(df["Time/Total"].iloc[-1])
-    return {
+    summary = {
         "final_return": float(tail["Metrics/EpRet"].mean()),
         "final_cost": float(tail["Metrics/EpCost"].mean()),
         "cost_std_last_fifth": float(tail["Metrics/EpCost"].std(ddof=1)),
@@ -84,6 +84,9 @@ def summarize_progress(progress_csv: Path, budget: float) -> dict:
         "total_steps": int(total_steps),
         "budget": budget,
     }
+    if "Metrics/EpOvershoot" in df.columns:  # nur im Modus cost_signal=overshoot
+        summary["final_overshoot"] = float(tail["Metrics/EpOvershoot"].mean())
+    return summary
 
 
 _FINITE_KEYS = (

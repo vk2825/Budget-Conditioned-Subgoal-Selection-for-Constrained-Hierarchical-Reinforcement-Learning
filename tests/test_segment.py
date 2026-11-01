@@ -113,3 +113,45 @@ def test_nonfinite_action_or_cost_aborts_instead_of_being_recorded():
         run_segment(FakeEnv(), NanLow(), **START, k=3, rng=np.random.default_rng(0))
     with pytest.raises(FloatingPointError):
         _run(FakeEnv(cost_per_step=float("nan")), k=3)
+
+
+class _CostsEnv(FakeEnv):
+    """Kosten je Schritt aus einer Liste (ein Eintrag pro Umgebungsschritt)."""
+
+    def __init__(self, costs, budget):
+        super().__init__(budget=budget)
+        self.costs = list(costs)
+
+    def step(self, action):
+        self.cost = self.costs[self.t]
+        return super().step(action)
+
+
+def _segments(costs, budget, k):
+    env, segs = _CostsEnv(costs, budget), []
+    obs, pose = np.zeros(2), (0.0, 0.0, 0.0)
+    for _ in range(len(costs) // k):
+        seg = run_segment(env, StubLow(), obs, pose, np.array([1.0, 0.0]), k, np.random.default_rng(0))
+        segs.append(seg)
+        obs, pose = seg.obs[seg.valid_len], tuple(float(x) for x in seg.poses[seg.valid_len])
+    return segs
+
+
+def test_overshoot_telescopes():
+    # B = 4, Segmentkosten 1, 2, 2, 1: Summe 6, Ueberschreitung max(0, 6 - 4) = 2, aufgeteilt auf die Segmente.
+    segs = _segments([1, 2, 2, 1], budget=4.0, k=1)
+    assert [round(seg.overshoot, 6) for seg in segs] == [0.0, 0.0, 1.0, 1.0]
+    assert sum(seg.overshoot for seg in segs) == pytest.approx(2.0)
+    assert segs[0].overshoot == 0.0  # bleibt im positiven Budget
+
+
+def test_a_segment_at_negative_budget_counts_its_full_cost_as_overshoot():
+    segs = _segments([5, 2], budget=4.0, k=1)  # nach Schritt 1 Budget -1, Schritt 2 kostet 2 bei bereits negativem Budget
+    assert segs[0].overshoot == pytest.approx(1.0)
+    assert segs[1].overshoot == pytest.approx(2.0)
+
+
+def test_overshoot_uses_true_budget_not_floor():
+    # Gesamtkosten 3 * B: die Summe bleibt 2 * B, das Signal liest das echte Restbudget und keine begrenzte Eingabe.
+    segs = _segments([3, 3, 3, 3], budget=4.0, k=1)
+    assert sum(seg.overshoot for seg in segs) == pytest.approx(8.0)

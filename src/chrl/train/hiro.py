@@ -88,7 +88,8 @@ def train_hiro(
             "seg_obs": (k + 1, obs_dim), "seg_acts": (k, _ACT_DIM), "seg_poses": (k + 1, 3), "goal0": (2,),
             "valid_len": ()}, _derived(seed, 4))
     multiplier = LagrangeMultiplier(cfg.lambda_init, agent.lambda_lr_high)
-    window = {name: CostWindow(cfg.cost_window) for name in ("ret", "cost", "len")}
+    overshoot_mode = hiro_cfg.cost_signal == "overshoot"
+    window = {name: CostWindow(cfg.cost_window) for name in ("ret", "cost", "len", "over")}
     rng = np.random.default_rng(_derived(seed, 1))  # Zufallsziele und Zufallsaktionen (gleich für beide Schalterstellungen)
     relabel_rng = np.random.default_rng(_derived(seed, 2))
 
@@ -122,7 +123,7 @@ def train_hiro(
     obs, info = env.reset(seed=_derived(seed, 100))  # Layout je Episode nur von Seed und Episodennummer abhängig
     require_finite("Reset", observation=obs)
     pose, remaining = info["pose"], info["budget_remaining"]
-    ep_ret = ep_cost = 0.0
+    ep_ret = ep_cost = ep_over = 0.0
     ep_steps = 0
     multiplier_values: list[float] = []
     multiplier_updates = 0
@@ -145,15 +146,16 @@ def train_hiro(
             valid = seg.valid_len
             high_next = agent.high_obs(seg.obs[valid], seg.budget_after, budget)
             high_buffer.add(
-                obs=high_obs, act=goal / scale, reward=seg.reward_sum, cost=seg.cost_sum, done=float(seg.terminated),
-                next_obs=high_next, seg_obs=seg.obs, seg_acts=seg.acts, seg_poses=seg.poses, goal0=goal,
-                valid_len=float(valid),
+                obs=high_obs, act=goal / scale, reward=seg.reward_sum, cost=seg.overshoot if overshoot_mode else seg.cost_sum,
+                done=float(seg.terminated), next_obs=high_next, seg_obs=seg.obs, seg_acts=seg.acts, seg_poses=seg.poses,
+                goal0=goal, valid_len=float(valid),
             )
             segment_stats["goal_dist"].append(float(np.linalg.norm(goal)))
             segment_stats["intrinsic"].append(counters["intrinsic"])
             segment_stats["reach"].append(float(np.linalg.norm(seg.goals[valid]) < 0.5 * np.linalg.norm(goal)))
 
             ep_ret, ep_cost, ep_steps = ep_ret + seg.reward_sum, ep_cost + seg.cost_sum, ep_steps + valid
+            ep_over += seg.overshoot
             if abs(seg.budget_after - (budget - ep_cost)) > 1e-6 * max(1.0, abs(budget)):
                 raise RuntimeError(
                     f"Restbudget {seg.budget_after:g} der Umgebung passt nicht zu Budget {budget:g} minus Kosten {ep_cost:g}")
@@ -161,7 +163,8 @@ def train_hiro(
                 window["ret"].add(ep_ret)
                 window["cost"].add(ep_cost)
                 window["len"].add(ep_steps)
-                ep_ret = ep_cost = 0.0
+                window["over"].add(ep_over)
+                ep_ret = ep_cost = ep_over = 0.0
                 ep_steps = 0
                 episodes_done += 1
                 obs, info = env.reset(seed=_derived(seed, 100 + episodes_done))
@@ -173,9 +176,9 @@ def train_hiro(
             if start_step > cfg.start_learning_steps:
                 update_high()
                 if epoch > warmup_epochs:
-                    jc = window["cost"].mean()
+                    jc = window["over" if overshoot_mode else "cost"].mean()
                     if jc is not None:
-                        multiplier.update(jc, budget)
+                        multiplier.update(jc, hiro_cfg.overshoot_limit_frac * budget if overshoot_mode else budget)
                         multiplier_updates += 1
             multiplier_values.append(multiplier.value)
 
@@ -199,6 +202,8 @@ def train_hiro(
                     "Lo/Loss_pi": _mean(losses["lo_loss_actor"]),
                     "Time/Total": time.time() - started,
                 }
+                if overshoot_mode:
+                    row["Metrics/EpOvershoot"] = _or_nan(window["over"].mean())
                 writer.write_epoch(row)
                 multiplier_values.clear()
                 multiplier_updates = 0

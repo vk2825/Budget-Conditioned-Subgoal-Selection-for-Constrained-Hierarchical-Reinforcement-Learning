@@ -53,3 +53,13 @@ def test_zero_wall_time_is_reported(tmp_path):
     csv = _write_csv(tmp_path, 4, time_total=[0.0, 0.0, 0.0, 0.0])
     summary = summarize_progress(csv, budget=25.0)
     assert validate_summary(summary, expected_steps=1000)
+
+
+def test_final_overshoot_only_when_the_column_exists(tmp_path):
+    csv = _write_csv(tmp_path, 10)
+    assert "final_overshoot" not in summarize_progress(csv, budget=25.0)
+    df = pd.read_csv(csv)
+    df["Metrics/EpOvershoot"] = np.arange(10, dtype=float)
+    df.to_csv(csv, index=False)
+    summary = summarize_progress(csv, budget=25.0)
+    assert summary["final_overshoot"] == 8.5  # Mittel des letzten Fuenftels (zwei Zeilen: 8 und 9)

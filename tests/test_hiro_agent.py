@@ -159,3 +159,41 @@ def test_state_dict_roundtrip_restores_both_levels():
     low_obs, high_obs = np.ones(OBS_DIM + 2, dtype=np.float32), np.ones(OBS_DIM + 1, dtype=np.float32)
     assert np.array_equal(agent.low.act(low_obs, deterministic=True), other.low.act(low_obs, deterministic=True))
     assert np.array_equal(agent.high.act(high_obs, deterministic=True), other.high.act(high_obs, deterministic=True))
+
+
+def test_default_hash_unchanged():
+    # Fingerabdruck eines fertigen Laufs des Hauptsweeps (summary.json, hiro_config_hash): bleibt bei Standardwerten gleich.
+    cfg = load_hiro_config(CONFIGS / "hiro_k25.yaml", {"budget_floor": -1})
+    assert config_hash(cfg.to_dict()) == "726134dcb7bc"
+    assert config_hash(dataclasses.asdict(cfg)) != "726134dcb7bc"  # asdict enthielte die neuen Felder
+    assert "cost_signal" not in cfg.to_dict() and "overshoot_limit_frac" not in cfg.to_dict()
+    over = load_hiro_config(CONFIGS / "hiro_k25.yaml", {"budget_floor": -1, "cost_signal": "overshoot", "overshoot_limit_frac": 0.2})
+    assert config_hash(over.to_dict()) != "726134dcb7bc"
+    assert over.to_dict()["cost_signal"] == "overshoot" and over.to_dict()["overshoot_limit_frac"] == 0.2
+
+
+def test_old_configs_without_the_cost_signal_keys_still_load():
+    assert HIRO.cost_signal == "expected" and HIRO.overshoot_limit_frac is None
+    old = {"k": 10, "goal_scale": 2.0, "relabel_candidates": 6, "relabel_std": 0.5, "budget_floor": -1.0}
+    assert HiroConfig(**old).cost_signal == "expected"
+    assert HiroConfig(**HIRO.to_dict()) == HIRO  # hiro_config.json (ohne Standardschluessel) laesst sich wieder einlesen
+
+
+@pytest.mark.parametrize("overrides", [
+    {"cost_signal": "foo"},
+    {"cost_signal": "overshoot"},
+    {"cost_signal": "overshoot", "overshoot_limit_frac": 0},
+    {"cost_signal": "overshoot", "overshoot_limit_frac": -0.1},
+    {"cost_signal": "overshoot", "overshoot_limit_frac": float("nan")},
+    {"cost_signal": "overshoot", "overshoot_limit_frac": float("inf")},
+    {"cost_signal": "overshoot", "overshoot_limit_frac": "abc"},
+])
+def test_cost_signal_validation(overrides):
+    with pytest.raises(ValueError):
+        load_hiro_config(CONFIGS / "hiro.yaml", overrides)
+
+
+def test_cost_signal_validation_also_covers_direct_construction():
+    with pytest.raises(ValueError):
+        dataclasses.replace(HIRO, cost_signal="overshoot")
+    assert dataclasses.replace(HIRO, cost_signal="overshoot", overshoot_limit_frac=0.2).overshoot_limit_frac == 0.2

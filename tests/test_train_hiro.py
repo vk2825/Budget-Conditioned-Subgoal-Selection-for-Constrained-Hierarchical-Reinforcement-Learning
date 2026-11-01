@@ -207,3 +207,54 @@ def test_episode_resets_are_seeded_per_episode_and_identically_for_both_systems(
 def test_inconsistent_budget_tracking_aborts(tmp_path):
     with pytest.raises(RuntimeError, match="Restbudget"):
         _run(tmp_path, FakeHiroEnv(cost=1.0, track_budget=False), steps=100)
+
+
+def _overshoot_hiro(frac=0.2, **extra):
+    return load_hiro_config(CONFIGS / "hiro.yaml", {"k": K, "relabel_candidates": 2, "cost_signal": "overshoot",
+                                                    "overshoot_limit_frac": frac, **extra})
+
+
+def test_train_hiro_overshoot_buffer(tmp_path):
+    # B = 1, Kosten 1 je Schritt, zwei Segmente je Episode (k = 5): Kosten 5 und 5, Ueberschreitung 4 und 5 (Summe 9 = 10 - 1).
+    _, rows, _, expected = _run(tmp_path / "e", FakeHiroEnv(cost=1.0), steps=100, budget=1.0)
+    _, rows_over, _, over = _run(tmp_path / "o", FakeHiroEnv(cost=1.0), steps=100, budget=1.0, hiro=_overshoot_hiro())
+    assert set(expected.sample(500)["cost"].tolist()) == {5.0}
+    assert set(over.sample(500)["cost"].tolist()) == {4.0, 5.0}
+    # Metrics/EpCost bleibt der echte Episodenkostenwert, nur das Lernsignal wechselt
+    assert rows_over["Metrics/EpCost"].iloc[-1] == pytest.approx(10.0)
+    assert rows_over["Metrics/EpOvershoot"].iloc[-1] == pytest.approx(9.0)
+    assert "Metrics/EpOvershoot" not in rows.columns  # Modus expected: Spalten wie bisher
+
+
+def test_overshoot_buffer_uses_the_true_budget_with_a_floor(tmp_path):
+    hiro = _overshoot_hiro(budget_floor=-1.0)
+    _, _, _, over = _run(tmp_path, FakeHiroEnv(cost=1.0), steps=100, budget=1.0, hiro=hiro)
+    assert set(over.sample(500)["cost"].tolist()) == {4.0, 5.0}  # nicht durch die Untergrenze der Eingabe verfaelscht
+
+
+def test_overshoot_summary_has_final_overshoot_only_in_that_mode(tmp_path):
+    expected, _, _, _ = _run(tmp_path / "e", FakeHiroEnv(cost=1.0), steps=100, budget=1.0)
+    over, _, _, _ = _run(tmp_path / "o", FakeHiroEnv(cost=1.0), steps=100, budget=1.0, hiro=_overshoot_hiro())
+    assert "final_overshoot" not in expected
+    assert over["final_overshoot"] == pytest.approx(9.0)
+
+
+class _RecordingMultiplier(hiro_module.LagrangeMultiplier):
+    calls: list = []
+
+    def update(self, episode_cost, limit):
+        type(self).calls.append((episode_cost, limit))
+        super().update(episode_cost, limit)
+
+
+def test_overshoot_mode_updates_the_multiplier_with_overshoot_against_the_scaled_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(hiro_module, "LagrangeMultiplier", _RecordingMultiplier)
+    # B = 0.4, Kosten 0.05 je Schritt: Episodenkosten 0.5 (ueber B), Ueberschreitung 0.1, Grenze 0.5 * 0.4 = 0.2.
+    _RecordingMultiplier.calls = []
+    _run(tmp_path / "o", FakeHiroEnv(cost=0.05), steps=100, budget=0.4, hiro=_overshoot_hiro(frac=0.5))
+    assert _RecordingMultiplier.calls
+    assert all(value == pytest.approx(0.1) and limit == pytest.approx(0.2) for value, limit in _RecordingMultiplier.calls)
+    _RecordingMultiplier.calls = []
+    _run(tmp_path / "e", FakeHiroEnv(cost=0.05), steps=100, budget=0.4)
+    assert _RecordingMultiplier.calls
+    assert all(value == pytest.approx(0.5) and limit == pytest.approx(0.4) for value, limit in _RecordingMultiplier.calls)

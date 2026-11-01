@@ -1,6 +1,5 @@
 """Läufe der eigenen Systeme (flach, Baseline, CHRL) über den Launcher parallel ausführen."""
 import argparse
-import dataclasses
 import sys
 from pathlib import Path
 
@@ -45,7 +44,7 @@ def main() -> None:
         if not args.hiro_config.exists():
             sys.exit(f"Hierarchische Systeme in der Matrix, aber {args.hiro_config} fehlt.")
         typed = load_hiro_config(args.hiro_config, parse_overrides(args.hiro_set))  # prüft die Werte vor dem Start
-        hiro_cfg = dataclasses.asdict(typed)
+        hiro_cfg = typed.to_dict()
         for spec in runs:
             if spec.system in _HIERARCHICAL:
                 validate_horizon(spec.episode_len, typed.k)  # k muss jede Episodenlänge der Matrix teilen

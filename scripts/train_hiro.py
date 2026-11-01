@@ -44,7 +44,7 @@ def main() -> None:
     clean_previous_attempt(args.run_dir)
     run_info = collect_run_info(REPO)
     write_run_info(args.run_dir, run_info)
-    agent_cfg, hiro_dict = dataclasses.asdict(cfg), dataclasses.asdict(hiro_cfg)
+    agent_cfg, hiro_dict = dataclasses.asdict(cfg), hiro_cfg.to_dict()
     (args.run_dir / "agent_config.json").write_text(
         json.dumps({**agent_cfg, "config_hash": config_hash(agent_cfg)}, indent=2), encoding="utf-8")
     (args.run_dir / "hiro_config.json").write_text(
