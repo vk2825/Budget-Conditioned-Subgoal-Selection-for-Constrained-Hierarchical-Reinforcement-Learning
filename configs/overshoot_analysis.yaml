@@ -1,0 +1,46 @@
+# Vorab festgelegte Auswertungsregel für das Folgeexperiment mit dem Überschreitungssignal (2 Systeme x 2 Zellen, Matrix
+# configs/sweep_overshoot.yaml mit 10 Seeds, 2,5 Mio Schritte). Festgelegt 2026-11-01 (Protokoll Eintrag 56/57), vor dem
+# Start der Läufe. Ausgewertet nur aus den eval_summary.json und eval_episodes.csv der Läufe (scripts/summarize_sweep.py).
+#
+# Das einzige primäre Urteil ist der Return in B25/T1000 (CHRL minus Baseline). Es gilt nur, wenn beide Systeme in dieser Zelle
+# die Bedingung `constraint` erfüllen (die Grenze des Überschreitungssignals gehalten, sonst ist der Return nicht
+# vergleichbar; die Tabelle trägt dann die Deutung "nicht vergleichbar"). Alles andere ist beschreibend.
+#
+# `limit_frac` (Anteil f der Grenze eps = f * B) wird NACH dem Pilot (configs/overshoot_pilot_rule.yaml) in einem eigenen
+# Commit eingetragen, vor jeder Auswertung echter Daten dieses Experiments. Solange er null ist, bricht scripts/summarize_sweep.py
+# mit "limit_frac fehlt" ab (kein stiller Ersatzwert).
+metrics: [ret, cost, satisfaction_rate, overshoot]   # overshoot = mittleres max(0, Kosten - Budget) je Bewertungsepisode (eval_episodes.csv)
+primary_metric: ret                          # das Urteil gilt für diese Kennzahl in rq1_cell (muss in metrics stehen)
+safety_metrics: [cost, satisfaction_rate, overshoot]   # Begleiter: berichtet, ohne eigenes Urteil; Teilmenge von metrics, ohne primary_metric
+better: {ret: higher, cost: lower, satisfaction_rate: higher, overshoot: lower}   # Richtung, in der die Differenz CHRL minus Baseline ein Vorteil für CHRL ist (nur für die Deutung); Schlüssel genau die metrics
+alpha: 0.05                   # Bootstrap-Intervall 95 %
+n_boot: 10000
+bootstrap_seed: 0             # macht die Intervalle reproduzierbar
+min_seeds: 5                  # weniger gültige Seeds (Paare) in einer Zelle: Zelle gilt als unvollständig (dann nie ein Effekt)
+effect_interval: t            # wie im Hauptsweep: das t-Intervall urteilt, beide Intervalle stehen in den Tabellen
+
+# Eine Bewertung zählt nur, wenn sie zu diesen Angaben passt (sonst Status mismatch):
+n_episodes: 100
+seed_base: 1000000
+steps: 2500000                # Trainingsschritte (genau), wie im Hauptsweep
+eval_version: 1               # Version der Bewertung (chrl.eval.run.EVAL_VERSION)
+k: 25
+goal_scale: 0.75
+env_id: SafetyPointGoal1-v0
+
+# Gültigkeitsbedingung: Mittel der Kennzahl `metric` über die gültigen Seeds eines Systems in einer Zelle höchstens
+# tolerance * limit_frac * B dieser Zelle (Gleichheit zählt als erfüllt). Verfehlt eines der beiden Systeme sie, ist die
+# Deutung der primären Kennzahl in dieser Zelle "nicht vergleichbar" (Skalierungszeile: eine der vier Kombinationen).
+constraint: {metric: overshoot, limit_frac: null, tolerance: 1.5}   # limit_frac: null = Platzhalter bis zum Pilot (siehe oben)
+
+# Zellen der Fragestellungen (alle müssen in configs/sweep_overshoot.yaml stehen und zusammen die ganze Matrix abdecken):
+rq1_cell: {budget: 25, episode_len: 1000}
+rq2_budget_cells:             # Skalierung mit dem Budget (T = 1000)
+  - {budget: 10, episode_len: 1000}
+  - {budget: 25, episode_len: 1000}
+rq2_length_cells: []          # keine Längenachse in diesem Experiment
+# Skalierungstest (Differenz der Differenzen, CHRL minus Baseline, Zelle b gegen Zelle a, seed-gepaart). Die Tabelle
+# sweep_scaling.csv trägt für den Return die Rolle "primär" (so beschriftet es das Werkzeug), das vorab festgelegte Urteil
+# dieses Experiments bleibt aber allein der Return in rq1_cell; die Skalierungszeile wird nur beschreibend berichtet.
+scaling_pairs:
+  - {name: budget_10_vs_25, a: {budget: 10, episode_len: 1000}, b: {budget: 25, episode_len: 1000}}

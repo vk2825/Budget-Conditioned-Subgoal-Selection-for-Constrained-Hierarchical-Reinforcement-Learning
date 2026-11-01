@@ -8,6 +8,12 @@ der Differenzen zwischen zwei Zellen, seed-gepaart, für alle Kennzahlen; die Sp
 Kennzahl). Beide Tabellen enden mit `role` (`primär`, `Begleiter` oder `beschreibend`) und `reading` (Deutung des Effekts
 in Worten, unter Beachtung der Richtung `better` je Kennzahl). Nicht vorhandene Werte (NaN) stehen als leeres CSV-Feld.
 
+Mit der Regel des Folgeexperiments (configs/overshoot_analysis.yaml, Matrix configs/sweep_overshoot.yaml) kommt die Kennzahl
+`overshoot` (mittlere Überschreitung des Budgets je Episode, aus `eval_episodes.csv`) in die Tabellen. Der Block `constraint`
+der Regel fügt `sweep_cells.csv` die Spalte `constraint_met` hinzu und setzt die Deutung der primären Kennzahl auf
+`nicht vergleichbar`, wenn in der Zelle eines der beiden Systeme die Bedingung verfehlt; die Konsole nennt die Bedingung je
+System und Zelle. Ohne `overshoot` und ohne Block sind Tabellen und Konsolenausgabe die des Hauptsweeps.
+
 Das vorab festgelegte Urteil (Effekt ja/nein) gilt nur für `primary_metric` der Regel in `rq1_cell` und für die primäre
 Kennzahl der Skalierung. Die Sicherheitsbegleiter (`safety_metrics`) zeigen auf der Konsole ebenfalls Effekt und Deutung,
 aber ausdrücklich als `beschreibend`.
@@ -17,7 +23,8 @@ unvollständige Skalierungszeile der primären Kennzahl; mit `--allow-incomplete
 Exit-Code 1: unvollständig oder teilweise fehlgeschlagen (Läufe nicht gültig, Zellen oder Paare mit zu wenigen Seeds,
 Skalierungszeile der primären Kennzahl mit zu wenigen Seeds, die in allen vier Läufen gültig sind).
 Exit-Code 2: Abbruch (Regel oder Matrix unlesbar, eine Zelle der Regel steht nicht in der Matrix, `primary_metric` oder
-`safety_metrics` passen nicht zu `metrics`, `better` passt nicht zu `metrics`, doppelter Paarname, kein einziger Laufordner), Traceback auf stderr; es
+`safety_metrics` passen nicht zu `metrics`, `better` passt nicht zu `metrics`, doppelter Paarname, Block `constraint` falsch oder
+ohne `limit_frac`, kein einziger Laufordner), Traceback auf stderr; es
 bleibt keine Ausgabedatei zurück.
 """
 import argparse
@@ -28,8 +35,8 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from chrl.analysis.sweep_tables import (BETTER_DIRECTIONS, cell_table, label_paired, label_scaling, load_sweep,
-                                        paired_difference, scaling_difference)
+from chrl.analysis.sweep_tables import (BETTER_DIRECTIONS, CONSTRAINT_MET, cell_table, constraint_settings, label_paired,
+                                        label_scaling, load_sweep, paired_difference, scaling_difference)
 
 REPO = Path(__file__).resolve().parents[1]
 OUTPUT_FILES = ("sweep_runs.csv", "sweep_cells.csv", "sweep_paired.csv", "sweep_scaling.csv")
@@ -82,6 +89,18 @@ def _print_scaling(scaling: pd.DataFrame, rule: dict) -> None:
                       f" | Effekt: {'ja' if row['effect'] else 'nein'} (beschreibend) | {reading}")
 
 
+def _print_constraint(cells: pd.DataFrame, rule: dict) -> None:
+    """Die Bedingung des Blocks `constraint` je System und Zelle: Mittel der Kennzahl gegen die Grenze, erfüllt oder verfehlt."""
+    settings = constraint_settings(rule)
+    metric, frac, tolerance = settings["metric"], settings["limit_frac"], settings["tolerance"]
+    print(f"Bedingung ({metric} höchstens {tolerance:g} * {frac:g} * B; nur bei erfüllter Bedingung sind die Systeme "
+          f"vergleichbar):")
+    for _, row in cells[cells["metric"] == metric].drop_duplicates(["system", "budget", "episode_len"]).iterrows():
+        mean = "n/a" if pd.isna(row["mean"]) else f"{row['mean']:.2f}"
+        print(f"  {row['system']} B={row['budget']:g} T={row['episode_len']}: {'erfüllt' if row[CONSTRAINT_MET] else 'verfehlt'}"
+              f" ({metric} {mean}, Grenze {tolerance * frac * row['budget']:.2f}, n={row['n_seeds']}/{row['n_expected']})")
+
+
 def _print_summary(runs: pd.DataFrame, cells: pd.DataFrame, paired: pd.DataFrame, scaling: pd.DataFrame, rule: dict) -> None:
     counts = runs["status"].value_counts()
     print("Läufe:", ", ".join(f"{status} {counts.get(status, 0)}" for status in ("ok", "missing", "corrupt", "stale", "mismatch")),
@@ -95,6 +114,8 @@ def _print_summary(runs: pd.DataFrame, cells: pd.DataFrame, paired: pd.DataFrame
             print(f"  {cell['system']} B={cell['budget']:g} T={cell['episode_len']}: {cell['n_seeds']}/{cell['n_expected']}")
     else:
         print("alle Zellen vollständig")
+    if constraint_settings(rule) is not None:
+        _print_constraint(cells, rule)
     rq1 = rule["rq1_cell"]
     select = lambda table: (table["budget"] == rq1["budget"]) & (table["episode_len"] == rq1["episode_len"])
     print(f"RQ1, Zelle B={rq1['budget']:g} T={rq1['episode_len']}:")
@@ -170,6 +191,7 @@ def summarize(args: argparse.Namespace) -> int:
     _check_rule_cells(rule, matrix)  # vor jeder Rechnung: sonst bricht die Ausgabe erst nach dem Schreiben ab
     _check_rule_roles(rule, matrix)
     _check_rule_better(rule)
+    constraint_settings(rule)  # Block constraint ohne limit_frac (Pilot noch nicht ausgewertet) bricht hier ab, ohne Ausgabe
     if not args.runs_dir.is_dir():
         raise FileNotFoundError(f"{args.runs_dir} ist kein Ordner")
     runs = load_sweep(args.runs_dir, matrix, rule)
@@ -179,7 +201,7 @@ def summarize(args: argparse.Namespace) -> int:
     paired = pd.concat([paired_difference(runs, metric, rule) for metric in rule["metrics"]], ignore_index=True)
     scaling = pd.concat([scaling_difference(runs, metric, rule) for metric in rule["metrics"]], ignore_index=True)
     scaling["primary"] = scaling["metric"] == rule["primary_metric"]
-    paired, scaling = label_paired(paired, rule), label_scaling(scaling, rule)  # Spalten role und reading am Ende
+    paired, scaling = label_paired(paired, rule, cells), label_scaling(scaling, rule, cells)  # Spalten role und reading am Ende
     args.out_dir.mkdir(parents=True, exist_ok=True)
     runs.to_csv(args.out_dir / "sweep_runs.csv", index=False)
     cells.to_csv(args.out_dir / "sweep_cells.csv", index=False)

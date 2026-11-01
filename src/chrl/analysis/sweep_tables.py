@@ -9,6 +9,12 @@ ausgewiesen (`n_seeds`, `incomplete`) und nie stillschweigend über weniger Seed
 Das Effekturteil stützt sich auf das Intervall, das die Regel in `effect_interval` nennt (`t` oder `bootstrap`). Das
 Perzentil-Bootstrap-Intervall eines Mittels deckt bei 5 Seeds den wahren Wert nur in etwa 82 % der Fälle (gemessen), das
 t-Intervall in etwa 93 %; beide Intervalle stehen in den Tabellen.
+
+Das Folgeexperiment mit dem Überschreitungssignal (configs/overshoot_analysis.yaml) nutzt dieselben Werkzeuge. Steht
+`overshoot` in `metrics` der Regel, kommt die Kennzahl aus `eval_episodes.csv` (`chrl.analysis.overshoot`) als weitere
+Spalte in die Tabellen. Ein Block `constraint` der Regel ergänzt `cell_table` um `constraint_met` und setzt die Deutung der
+primären Kennzahl auf `nicht vergleichbar`, wenn ein beteiligtes System die Bedingung verfehlt. Ohne beides sind alle Tabellen
+Spalte für Spalte die des Hauptsweeps.
 """
 import hashlib
 import json
@@ -21,6 +27,7 @@ import pandas as pd
 from scipy.stats import t as student_t
 
 from chrl.analysis.metrics import bootstrap_ci
+from chrl.analysis.overshoot import episode_overshoot
 from chrl.launch.matrix import expand_matrix
 
 SUMMARY_FILE = "eval_summary.json"  # wie in chrl.eval.run (dort nicht importiert: das lädt torch)
@@ -56,6 +63,19 @@ EFFECT_INTERVALS = ("t", "bootstrap")  # erlaubte Werte von effect_interval in d
 BETTER_DIRECTIONS = ("higher", "lower")  # erlaubte Werte von better in der Regel
 READING_KINDS = ("paired", "scaling")
 ROLE_PRIMARY, ROLE_COMPANION, ROLE_DESCRIPTIVE = "primär", "Begleiter", "beschreibend"
+OVERSHOOT = "overshoot"  # zusätzliche Kennzahl aus eval_episodes.csv, nur wenn die Regel sie in metrics nennt
+CONSTRAINT_MET = "constraint_met"  # Spalte von cell_table, nur mit Block `constraint` in der Regel
+NOT_COMPARABLE = "nicht vergleichbar"  # Deutung der primären Kennzahl, wenn ein beteiligtes System die Bedingung verfehlt
+
+
+def run_columns(rule: dict) -> list[str]:
+    """Spalten der Lauftabelle: `RUN_COLUMNS`, dazu `overshoot`, wenn die Regel die Kennzahl in `metrics` nennt."""
+    return RUN_COLUMNS + [OVERSHOOT] if OVERSHOOT in rule.get("metrics", ()) else list(RUN_COLUMNS)
+
+
+def cell_columns(rule: dict) -> list[str]:
+    """Spalten von `cell_table`: `CELL_COLUMNS`, dazu `constraint_met`, wenn die Regel einen Block `constraint` hat."""
+    return CELL_COLUMNS + [CONSTRAINT_MET] if "constraint" in rule else list(CELL_COLUMNS)
 
 
 def csv_fingerprint(data: bytes) -> tuple[int, str]:
@@ -197,10 +217,13 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
       SHA-256 von `model.pt`, `total_steps` der `summary.json` ungleich `model_total_steps`),
     - `mismatch`: passt nicht zu Matrixzeile oder Regel (`n_episodes`, `seed_base`, `eval_version`, `steps` und `k`,
       `goal_scale`, `env_id`, wenn die Regel sie nennt),
-    - `ok`: sonst. Zuletzt müssen die `ok`-Läufe in `UNIFORM_KEYS` übereinstimmen; hat ein Schlüssel mehrere Werte, werden
+    - `ok`: sonst. Nennt die Regel `overshoot` in `metrics`, wird die Kennzahl für jeden sonst gültigen Lauf aus der
+      (geprüften) `eval_episodes.csv` berechnet; ist das nicht möglich (z. B. Spalte `cost` fehlt), ist der Lauf `corrupt`.
+      Zuletzt müssen die `ok`-Läufe in `UNIFORM_KEYS` übereinstimmen; hat ein Schlüssel mehrere Werte, werden
       alle `ok`-Läufe `mismatch` (streng mit Absicht: welcher Lauf der falsche ist, lässt sich nicht entscheiden).
     """
     runs_dir = Path(runs_dir)
+    columns = run_columns(rule)
     rows, ok_contents = [], []
     for spec in expand_matrix(matrix):
         run_dir = runs_dir / spec.run_id
@@ -215,17 +238,26 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
                 if reasons := check():
                     status, reason = name, "; ".join(reasons)
                     break
+        extra = {}
+        if status == "ok" and OVERSHOOT in columns:
+            # Die Tabelle ist hier schon gegen Zeilenzahl und SHA-256 der eval_summary.json geprüft (`_table_problems`).
+            try:
+                extra[OVERSHOOT] = episode_overshoot(run_dir / "eval_episodes.csv", spec.budget)
+            except (OSError, ValueError) as error:
+                status, reason = "corrupt", f"{OVERSHOOT} nicht berechenbar: {type(error).__name__}: {error}"
         if status == "ok":
             ok_contents.append(content)
         metrics = {column: float(content[key]) if status == "ok" else math.nan for column, key in _METRIC_KEYS.items()}
+        if OVERSHOOT in columns:
+            metrics[OVERSHOOT] = extra.get(OVERSHOOT, math.nan)
         rows.append({"run_id": spec.run_id, "system": spec.system, "budget": spec.budget,
                      "episode_len": spec.episode_len, "seed": spec.seed, "status": status, "reason": reason, **metrics})
-    df = pd.DataFrame(rows, columns=RUN_COLUMNS)
+    df = pd.DataFrame(rows, columns=columns)
     if problems := _uniformity_problems(ok_contents):
         ok = df["status"] == "ok"
         df.loc[ok, "status"] = "mismatch"
         df.loc[ok, "reason"] = "; ".join(problems)
-        df.loc[ok, list(_METRIC_KEYS)] = math.nan
+        df.loc[ok, [column for column in columns if column in _METRIC_KEYS or column == OVERSHOOT]] = math.nan
     return df
 
 
@@ -262,15 +294,61 @@ def _mean_or_nan(values: np.ndarray) -> float:
     return float(values.mean()) if len(values) else math.nan
 
 
+CONSTRAINT_KEYS = ("metric", "limit_frac", "tolerance")
+
+
+def constraint_settings(rule: dict) -> dict | None:
+    """Der geprüfte Block `constraint` der Regel (`metric`, `limit_frac`, `tolerance`) oder `None`, wenn die Regel keinen hat.
+
+    Die Bedingung lautet: Mittel von `metric` über die gültigen Seeds eines Systems in einer Zelle höchstens
+    `tolerance * limit_frac * budget`. Fehler (`ValueError`): kein Block der Form Zuordnung, unbekannter Schlüssel, `metric`
+    steht nicht in `metrics`, `limit_frac` fehlt oder ist `null` (der Pilot muss zuerst ausgewertet werden, es gibt keinen
+    stillen Ersatzwert), `limit_frac` oder `tolerance` keine endliche Zahl größer 0.
+    """
+    if "constraint" not in rule:
+        return None
+    block = rule["constraint"]
+    if not isinstance(block, dict):
+        raise ValueError(f"constraint muss eine Zuordnung {', '.join(CONSTRAINT_KEYS)} sein: {block!r}")
+    if unknown := sorted(set(block) - set(CONSTRAINT_KEYS)):
+        raise ValueError(f"constraint: unbekannte Schlüssel {unknown}, erlaubt sind {list(CONSTRAINT_KEYS)}")
+    metric = block.get("metric")
+    if metric not in rule["metrics"]:
+        raise ValueError(f"constraint: metric {metric!r} steht nicht in metrics {rule['metrics']}")
+    if block.get("limit_frac") is None:
+        raise ValueError("constraint: limit_frac fehlt, der Pilot muss zuerst ausgewertet werden "
+                         "(configs/overshoot_pilot_rule.yaml), dann wird der Wert in einem eigenen Commit eingetragen")
+    for key in ("limit_frac", "tolerance"):
+        value = block.get(key)
+        if not _is_finite_number(value) or value <= 0:
+            raise ValueError(f"constraint: {key} muss eine endliche Zahl größer 0 sein: {value!r}")
+    return {"metric": metric, "limit_frac": block["limit_frac"], "tolerance": block["tolerance"]}
+
+
+def _constraint_met(valid: pd.DataFrame, budget: float, settings: dict) -> bool:
+    """Mittel der Kennzahl über die gültigen Seeds höchstens `tolerance * limit_frac * budget` (Gleichheit zählt, bis auf
+    Rundung); ohne gültigen Seed nie."""
+    values = valid[settings["metric"]].to_numpy(dtype=float)
+    if len(values) == 0:
+        return False
+    limit = settings["tolerance"] * settings["limit_frac"] * budget
+    mean = float(values.mean())
+    return bool(mean <= limit or math.isclose(mean, limit, rel_tol=1e-9))
+
+
 def cell_table(df: pd.DataFrame, rule: dict) -> pd.DataFrame:
     """Je (System, Budget, Episodenlänge) und Metrik: Mittel über die gültigen Seeds mit Bootstrap- und t-Intervall.
 
     `n_seeds` zählt die Läufe mit Status `ok`, `n_expected` alle Läufe der Zelle, `incomplete` ist `n_seeds < min_seeds`.
-    Mit weniger als 2 gültigen Seeds sind die Intervalle NaN, ohne gültigen Seed auch das Mittel.
+    Mit weniger als 2 gültigen Seeds sind die Intervalle NaN, ohne gültigen Seed auch das Mittel. Hat die Regel einen Block
+    `constraint`, kommt die Spalte `constraint_met` hinzu (je System und Zelle, in jeder Metrikzeile wiederholt; siehe
+    `constraint_settings`).
     """
+    settings = constraint_settings(rule)
     rows = []
     for (system, budget, episode_len), group in df.groupby(["system", "budget", "episode_len"], sort=False):
         valid = group[group["status"] == "ok"]
+        met = {} if settings is None else {CONSTRAINT_MET: _constraint_met(valid, float(budget), settings)}
         for metric in rule["metrics"]:
             values = valid[metric].to_numpy(dtype=float)
             ci_low = ci_high = math.nan
@@ -280,8 +358,8 @@ def cell_table(df: pd.DataFrame, rule: dict) -> pd.DataFrame:
             rows.append({"system": system, "budget": budget, "episode_len": episode_len, "metric": metric,
                          "mean": _mean_or_nan(values), "ci_low": ci_low, "ci_high": ci_high, "ci_t_low": ci_t_low,
                          "ci_t_high": ci_t_high, "n_seeds": len(values), "n_expected": len(group),
-                         "incomplete": len(values) < rule["min_seeds"]})
-    return pd.DataFrame(rows, columns=CELL_COLUMNS)
+                         "incomplete": len(values) < rule["min_seeds"], **met})
+    return pd.DataFrame(rows, columns=cell_columns(rule))
 
 
 def effect_sizes(diffs: np.ndarray) -> tuple[float, float]:
@@ -420,19 +498,53 @@ def scaling_role(metric: str, rule: dict) -> str:
     return _role(metric, rule)
 
 
-def _label(table: pd.DataFrame, kind: str, mean_column: str, roles: list[str], rule: dict) -> pd.DataFrame:
-    readings = [reading(kind, row[mean_column], bool(row["effect"]), bool(row["incomplete"]), int(row["n_pairs"]),
-                        rule["better"][row["metric"]], rule["min_seeds"]) for _, row in table.iterrows()]
+def _constraint_lookup(cells: pd.DataFrame | None) -> dict:
+    """(System, Budget, Episodenlänge) -> `constraint_met` aus der Tabelle von `cell_table`."""
+    if cells is None or CONSTRAINT_MET not in cells.columns:
+        raise ValueError(f"Die Regel hat einen Block constraint: die Tabelle von cell_table mit der Spalte {CONSTRAINT_MET} "
+                         "wird zum Beschriften gebraucht")
+    return {(row["system"], float(row["budget"]), int(row["episode_len"])): bool(row[CONSTRAINT_MET])
+            for _, row in cells.drop_duplicates(["system", "budget", "episode_len"]).iterrows()}
+
+
+def _both_systems_meet(met: dict, *cells: tuple[float, int]) -> bool:
+    """Beide Systeme erfüllen die Bedingung in allen genannten Zellen (eine Zelle ohne Eintrag gilt als verfehlt)."""
+    return all(met.get((system, float(budget), int(episode_len)), False)
+               for system in (BASELINE, CHRL) for budget, episode_len in cells)
+
+
+def _label(table: pd.DataFrame, kind: str, mean_column: str, roles: list[str], rule: dict,
+           not_comparable: list[bool]) -> pd.DataFrame:
+    readings = [NOT_COMPARABLE if blocked and row["metric"] == rule["primary_metric"] else
+                reading(kind, row[mean_column], bool(row["effect"]), bool(row["incomplete"]), int(row["n_pairs"]),
+                        rule["better"][row["metric"]], rule["min_seeds"])
+                for blocked, (_, row) in zip(not_comparable, table.iterrows())]
     return table.assign(role=roles, reading=readings)
 
 
-def label_paired(paired: pd.DataFrame, rule: dict) -> pd.DataFrame:
-    """Kopie der Tabelle von `paired_difference` mit den Spalten `role` und `reading` am Ende."""
+def label_paired(paired: pd.DataFrame, rule: dict, cells: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Kopie der Tabelle von `paired_difference` mit den Spalten `role` und `reading` am Ende.
+
+    Hat die Regel einen Block `constraint`, braucht die Funktion die Tabelle von `cell_table` (`cells`): die Deutung der
+    primären Kennzahl ist dann `nicht vergleichbar`, wenn in der Zelle der Zeile eines der beiden Systeme `constraint_met`
+    verfehlt (Rolle und Zahlen bleiben). Ohne Block ist `cells` ohne Wirkung.
+    """
     roles = [paired_role(row["metric"], row["budget"], row["episode_len"], rule) for _, row in paired.iterrows()]
-    return _label(paired, "paired", "mean_diff", roles, rule)
+    blocked = [False] * len(paired)
+    if constraint_settings(rule) is not None:
+        met = _constraint_lookup(cells)
+        blocked = [not _both_systems_meet(met, (row["budget"], row["episode_len"])) for _, row in paired.iterrows()]
+    return _label(paired, "paired", "mean_diff", roles, rule, blocked)
 
 
-def label_scaling(scaling: pd.DataFrame, rule: dict) -> pd.DataFrame:
+def label_scaling(scaling: pd.DataFrame, rule: dict, cells: pd.DataFrame | None = None) -> pd.DataFrame:
     """Kopie der Tabelle von `scaling_difference` mit den Spalten `role` und `reading` am Ende (nach `primary`, falls
-    vorhanden)."""
-    return _label(scaling, "scaling", "mean_dod", [scaling_role(metric, rule) for metric in scaling["metric"]], rule)
+    vorhanden). Mit Block `constraint` in der Regel wie bei `label_paired`: die Deutung der primären Kennzahl ist
+    `nicht vergleichbar`, wenn eine der vier Kombinationen aus System und Zelle (a, b) die Bedingung verfehlt."""
+    roles = [scaling_role(metric, rule) for metric in scaling["metric"]]
+    blocked = [False] * len(scaling)
+    if constraint_settings(rule) is not None:
+        met = _constraint_lookup(cells)
+        blocked = [not _both_systems_meet(met, (row["budget_a"], row["episode_len_a"]),
+                                          (row["budget_b"], row["episode_len_b"])) for _, row in scaling.iterrows()]
+    return _label(scaling, "scaling", "mean_dod", roles, rule, blocked)

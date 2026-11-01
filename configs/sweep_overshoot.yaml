@@ -1,0 +1,13 @@
+# Folgeexperiment mit dem Überschreitungssignal (cost_signal=overshoot): beide Systeme trainieren mit derselben Grenze
+# eps = f * B (f aus dem Pilot, configs/overshoot_pilot_rule.yaml). Zwei Zellen, ein System-Paar je Seed.
+# Auswertung: scripts/summarize_sweep.py --matrix configs/sweep_overshoot.yaml --rule configs/overshoot_analysis.yaml
+# Läufe starten mit scripts/run_sweep.py --config configs/sweep_overshoot.yaml, --hiro-config configs/hiro_k25.yaml,
+# --hiro-set budget_floor=-1 --hiro-set cost_signal=overshoot --hiro-set overshoot_limit_frac=<f> (wie im Hauptsweep).
+# Die Seeds 200 bis 209 sind von allen anderen Läufen getrennt (Sweep 0 bis 19, Goal2-Diagnose 100 bis 102, Pilot 300 bis 302).
+systems: [hiro_baseline, chrl]
+cells:
+  - {budget: 10, episode_len: 1000}
+  - {budget: 25, episode_len: 1000}
+seeds: [200, 201, 202, 203, 204, 205, 206, 207, 208, 209]
+# Seed für Seed (alle Zellen beider Systeme für Seed 200, dann 201, ...): bei Zeitmangel zählen die vollständigen Seeds.
+order: seed_major

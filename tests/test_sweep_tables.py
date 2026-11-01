@@ -1309,3 +1309,61 @@ def test_a_rule_without_better_aborts_before_writing(tmp_path):
     process, out = _run(tmp_path, runs, rule=rule)
     assert process.returncode == 2 and "better" in process.stderr
     assert not any((out / name).exists() for name in OUTPUTS)
+
+
+# ---------- Kompatibilität: Folgeexperiment mit Überschreitungssignal (Kennzahl overshoot, Block constraint) ----------
+
+def test_old_rule_outputs_unchanged(tmp_path):
+    """Mit der festgelegten Regel des Hauptsweeps haben alle vier Ausgabetabellen genau die bisherigen Spalten, ohne
+    `overshoot` und ohne `constraint_met`; das Verhalten des laufenden Hauptsweeps ändert sich nicht."""
+    runs = tmp_path / "runs"
+    _write_all(runs, lambda spec: {"ret": 10.0 if spec.system == "chrl" else 8.0, "cost": 20.0, "sat": 0.5})
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert list(pd.read_csv(out / "sweep_runs.csv").columns) == [
+        "run_id", "system", "budget", "episode_len", "seed", "status", "reason", "ret", "cost", "satisfaction_rate"]
+    assert list(pd.read_csv(out / "sweep_cells.csv").columns) == [
+        "system", "budget", "episode_len", "metric", "mean", "ci_low", "ci_high", "ci_t_low", "ci_t_high", "n_seeds",
+        "n_expected", "incomplete"]
+    assert list(pd.read_csv(out / "sweep_paired.csv").columns) == [
+        "budget", "episode_len", "metric", "mean_paired_baseline", "mean_paired_chrl", "mean_diff", "ci_low", "ci_high",
+        "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete", "effect", "direction", "role", "reading"]
+    assert list(pd.read_csv(out / "sweep_scaling.csv").columns) == [
+        "pair", "metric", "budget_a", "episode_len_a", "budget_b", "episode_len_b", "mean_diff_a", "mean_diff_b",
+        "mean_dod", "ci_low", "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete", "effect",
+        "direction", "primary", "role", "reading"]
+    assert set(pd.read_csv(out / "sweep_cells.csv")["metric"]) == {"ret", "cost", "satisfaction_rate"}
+    assert "nicht vergleichbar" not in process.stdout and "Bedingung" not in process.stdout
+    assert "constraint" not in COMMITTED_RULE
+
+
+def test_empty_length_cells_allowed(tmp_path):
+    """Das Folgeexperiment hat keine Längenachse: zwei Zellen, `rq2_length_cells: []`, ein Skalierungspaar."""
+    matrix = {**MATRIX, "cells": [{"budget": 10, "episode_len": 1000}, {"budget": 25, "episode_len": 1000}],
+              "seeds": MATRIX["seeds"][:5]}
+    rule = {**RULE, "rq2_budget_cells": matrix["cells"], "rq2_length_cells": [],
+            "scaling_pairs": [{"name": "budget_10_vs_25", "a": matrix["cells"][0], "b": matrix["cells"][1]}]}
+    runs = tmp_path / "runs"
+    for spec in expand_matrix(matrix):
+        _write_run(runs, spec, ret=10.0 + spec.seed % 3 if spec.system == "chrl" else 8.0 + spec.seed % 2)
+    matrix_file, rule_file = tmp_path / "small_matrix.yaml", tmp_path / "small_rule.yaml"
+    matrix_file.write_text(yaml.safe_dump(matrix), encoding="utf-8")
+    rule_file.write_text(yaml.safe_dump(rule), encoding="utf-8")
+    process, out = _run(tmp_path, runs, rule=rule_file, matrix=matrix_file)
+    assert process.returncode == 0, process.stdout + process.stderr
+    scaling = pd.read_csv(out / "sweep_scaling.csv")
+    assert scaling["pair"].unique().tolist() == ["budget_10_vs_25"] and len(scaling) == 3
+    assert set(pd.read_csv(out / "sweep_paired.csv")["budget"]) == {10.0, 25.0}
+    assert "RQ2, Skalierung" in process.stdout
+
+
+def test_empty_length_cells_do_not_hide_a_cell_that_is_not_in_the_matrix(tmp_path):
+    """`rq2_length_cells: []` lockert nur die Längenachse; eine falsche Zelle in `rq1_cell` bricht weiterhin ab."""
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(yaml.safe_dump({**RULE, "rq2_length_cells": [], "rq1_cell": {"budget": 99, "episode_len": 1000}}),
+                    encoding="utf-8")
+    process, out = _run(tmp_path, runs, rule=rule)
+    assert process.returncode == 2 and "rq1_cell" in process.stderr and "nicht in der Matrix" in process.stderr
+    assert not any((out / name).exists() for name in OUTPUTS)
