@@ -44,10 +44,17 @@ def _write_episodes(path: Path, costs) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_run(root: Path, spec, extra: float, ret: float) -> None:
-    """Fertiger, bewerteter Lauf mit `N_EPISODES` Episoden der Kosten `budget + extra`."""
+HIRO_CONFIG = {"k": 25, "goal_scale": 0.75, "relabel_candidates": 10, "relabel_std": 0.1, "budget_floor": -1.0,
+               "cost_signal": "overshoot", "overshoot_limit_frac": LIMIT_FRAC}  # wie von HiroConfig.to_dict geschrieben
+
+
+def _write_run(root: Path, spec, extra: float, ret: float, hiro_config=HIRO_CONFIG) -> None:
+    """Fertiger, bewerteter Lauf mit `N_EPISODES` Episoden der Kosten `budget + extra` und `hiro_config.json`
+    (`hiro_config=None`: Datei weglassen)."""
     run = root / spec.run_id
     run.mkdir(parents=True, exist_ok=True)
+    if hiro_config is not None:
+        (run / "hiro_config.json").write_text(json.dumps(hiro_config), encoding="utf-8")
     model = f"Modell {spec.run_id}".encode("utf-8")
     (run / "model.pt").write_bytes(model)
     _write_episodes(run / "eval_episodes.csv", [spec.budget + extra] * N_EPISODES)
@@ -536,3 +543,97 @@ def test_an_incomplete_scaling_row_changes_the_exit_code_by_default_but_not_with
     assert module.summarize(args({**RULE, "scaling_primary": False})) == 0
     scaling = pd.read_csv(tmp_path / "out" / "sweep_scaling.csv")
     assert scaling.loc[scaling["metric"] == "ret", "role"].iloc[0] == "beschreibend" and not scaling["primary"].any()
+
+
+# ---------- Trainingssignal der Läufe (hiro_config.json) ----------
+
+def _first_chrl_spec():
+    return next(spec for spec in expand_matrix(MATRIX) if spec.system == "chrl")
+
+
+def _with_config(tmp_path, config, spec=None):
+    """Alle Läufe mit dem richtigen Signal, ein Lauf (`spec`, Standard: der erste CHRL-Lauf) mit `config`."""
+    spec = spec or _first_chrl_spec()
+    for other in expand_matrix(MATRIX):
+        _write_run(tmp_path, other, 1.0, _ret(other), hiro_config=config if other.run_id == spec.run_id else HIRO_CONFIG)
+    return load_sweep(tmp_path, MATRIX, RULE).set_index("run_id").loc[spec.run_id]
+
+
+def test_runs_with_the_registered_signal_and_limit_are_ok(tmp_path):
+    _write_all(tmp_path)
+    assert (load_sweep(tmp_path, MATRIX, RULE)["status"] == "ok").all()
+
+
+def test_a_run_in_expected_mode_is_a_mismatch(tmp_path):
+    config = {key: value for key, value in HIRO_CONFIG.items() if key not in ("cost_signal", "overshoot_limit_frac")}
+    row = _with_config(tmp_path, config)  # HiroConfig.to_dict lässt die Standardwerte weg
+    assert row["status"] == "mismatch" and "cost_signal" in row["reason"] and "expected" in row["reason"]
+    assert math.isnan(row["ret"]) and math.isnan(row["overshoot"])
+
+
+def test_a_run_with_another_limit_fraction_is_a_mismatch(tmp_path):
+    row = _with_config(tmp_path, {**HIRO_CONFIG, "overshoot_limit_frac": 0.4})
+    assert row["status"] == "mismatch" and "overshoot_limit_frac" in row["reason"] and "0.4" in row["reason"]
+    assert "0.2" in row["reason"]
+
+
+def test_a_limit_fraction_that_differs_only_by_rounding_is_accepted(tmp_path):
+    row = _with_config(tmp_path, {**HIRO_CONFIG, "overshoot_limit_frac": LIMIT_FRAC * (1 + 1e-12)})
+    assert row["status"] == "ok"
+
+
+@pytest.mark.parametrize("config", [{**HIRO_CONFIG, "cost_signal": "expected"},
+                                    {**HIRO_CONFIG, "overshoot_limit_frac": None},
+                                    {**HIRO_CONFIG, "overshoot_limit_frac": "0.2"},
+                                    {**HIRO_CONFIG, "overshoot_limit_frac": True}])
+def test_other_wrong_signal_values_are_mismatches(tmp_path, config):
+    assert _with_config(tmp_path, config)["status"] == "mismatch"
+
+
+def test_a_missing_hiro_config_is_not_ok_and_says_why(tmp_path):
+    row = _with_config(tmp_path, None)
+    assert row["status"] == "corrupt" and "hiro_config.json fehlt" in row["reason"] and math.isnan(row["ret"])
+
+
+@pytest.mark.parametrize("damage", ["{kaputt", "[1, 2]"])
+def test_an_unusable_hiro_config_is_corrupt(tmp_path, damage):
+    spec = _first_chrl_spec()
+    _with_config(tmp_path, HIRO_CONFIG, spec)
+    (tmp_path / spec.run_id / "hiro_config.json").write_text(damage, encoding="utf-8")
+    row = load_sweep(tmp_path, MATRIX, RULE).set_index("run_id").loc[spec.run_id]
+    assert row["status"] == "corrupt" and "hiro_config.json" in row["reason"]
+
+
+def test_a_wrong_signal_is_reported_by_the_script_and_exit_code_is_one(tmp_path):
+    runs = tmp_path / "runs"
+    for spec in expand_matrix(MATRIX):
+        _write_run(runs, spec, 1.0, _ret(spec), hiro_config={**HIRO_CONFIG, "cost_signal": "expected"}
+                   if spec.run_id == _first_chrl_spec().run_id else HIRO_CONFIG)
+    process, out = _run_script(tmp_path, runs, RULE)
+    assert process.returncode == 1 and "mismatch 1" in process.stdout and "cost_signal" in process.stdout
+
+
+def test_without_the_constraint_block_hiro_config_is_not_read(tmp_path):
+    old = {key: value for key, value in RULE.items() if key != "constraint"}
+    for spec in expand_matrix(MATRIX):
+        _write_run(tmp_path, spec, 1.0, _ret(spec), hiro_config=None)  # keine Datei: die alte Regel liest sie nicht
+    assert (load_sweep(tmp_path, MATRIX, old)["status"] == "ok").all()
+
+
+# ---------- dokumentierter Startbefehl ----------
+
+def test_the_documented_launch_command_of_the_main_run_names_the_registered_settings():
+    text = (REPO / "configs" / "sweep_overshoot.yaml").read_text(encoding="utf-8")
+    header = " ".join(line.lstrip("# ").strip() for line in text.splitlines() if line.startswith("#"))
+    for part in ("--steps 2500000", "--hiro-config configs/hiro_k25.yaml", "--hiro-set budget_floor=-1",
+                 "--hiro-set cost_signal=overshoot", "--hiro-set overshoot_limit_frac=<f>",
+                 "--config configs/sweep_overshoot.yaml", "--runs-dir runs/overshoot_main", "--max-parallel 10"):
+        assert part in header, part
+    assert COMMITTED_RULE["steps"] == 2_500_000  # die Auswertung verlangt dieselbe Schrittzahl
+
+
+@pytest.mark.parametrize("name", ["sweep_overshoot_pilot.yaml", "overshoot_pilot_rule.yaml"])
+def test_the_documented_launch_command_of_the_pilot_names_the_steps_explicitly(name):
+    text = (REPO / "configs" / name).read_text(encoding="utf-8")
+    pilot_rule = yaml.safe_load((REPO / "configs" / "overshoot_pilot_rule.yaml").read_text(encoding="utf-8"))
+    assert f"--steps {pilot_rule['steps']}" in text and "--hiro-config configs/hiro_k25.yaml" in text

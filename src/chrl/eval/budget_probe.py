@@ -201,7 +201,8 @@ def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict)
 
     Hat die Tabelle die Spalte `qc` (Aufruf mit `with_critic`), kommen hinzu: `qc_shift`, das Mittel von
     `qc(low_fraction) - qc(reference_fraction)` über die Entscheidungen, und `qc_shift_rel`, `qc_shift` geteilt durch das
-    Mittel von `|qc(reference_fraction)|` (ist dieses Mittel genau 0: 0,0 bei `qc_shift == 0`, sonst `ValueError`). Ohne die
+    Mittel von `|qc(reference_fraction)|` (ist dieses Mittel genau 0: 0,0 bei `qc_shift == 0`, sonst `ValueError`). Ein positiver
+    `qc_shift` heißt: der Kosten-Critic erwartet bei niedrigem Budget mehr Kosten als beim Referenzbudget. Ohne die
     Spalte bleibt das Ergebnis genau wie bisher.
 
     Hat die Tabelle die Spalten `implied_dx`, `implied_dy`, `implied_clear` (Aufruf mit `implied_lambda`), kommen hinzu:

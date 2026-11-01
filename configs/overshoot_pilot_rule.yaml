@@ -4,7 +4,7 @@
 # der Pilot tunt nicht CHRL. Auswertung: scripts/evaluate_overshoot_pilot.py
 # (nur aus summary.json und hiro_config.json der Läufe). Läufe starten mit
 #   scripts/run_sweep.py --config configs/sweep_overshoot_pilot.yaml --runs-dir runs/overshoot_pilot_f<Prozent>
-#       --hiro-config configs/hiro_k25.yaml --hiro-set budget_floor=-1
+#       --steps 1000000 --hiro-config configs/hiro_k25.yaml --hiro-set budget_floor=-1
 #       --hiro-set cost_signal=overshoot --hiro-set overshoot_limit_frac=<f>
 # (dieselbe Hierarchie-Konfiguration wie der Hauptsweep: k und goal_scale kommen aus hiro_k25.yaml, nicht aus --hiro-set;
 # die Auswertung prüft k, goal_scale und budget_floor und weist Läufe mit anderen Werten zurück, z. B. mit hiro.yaml: k 10).

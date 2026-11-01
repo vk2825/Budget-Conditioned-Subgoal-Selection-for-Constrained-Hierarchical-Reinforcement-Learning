@@ -22,6 +22,9 @@ Das vorab festgelegte Urteil (Effekt ja/nein) gilt nur für `primary_metric` der
 Kennzahl der Skalierung. Die Sicherheitsbegleiter (`safety_metrics`) zeigen auf der Konsole ebenfalls Effekt und Deutung,
 aber ausdrücklich als `beschreibend`.
 
+Der Exit-Code bedeutet nur die Vollständigkeit der Zellen (wie im Hauptsweep); eine verfehlte Gültigkeitsbedingung ändert ihn
+nicht, sie steht in `constraint_met`, `comparable` und in der Deutung `nicht vergleichbar`.
+
 Exit-Code 0: vollständig (alle Läufe gültig, keine unvollständige Zelle, kein unvollständiges Paar und keine
 unvollständige Skalierungszeile der primären Kennzahl; mit `--allow-incomplete` auch sonst).
 Exit-Code 1: unvollständig oder teilweise fehlgeschlagen (Läufe nicht gültig, Zellen oder Paare mit zu wenigen Seeds,

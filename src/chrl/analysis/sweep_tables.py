@@ -15,6 +15,13 @@ Das Folgeexperiment mit dem Überschreitungssignal (configs/overshoot_analysis.y
 Spalte in die Tabellen. Ein Block `constraint` der Regel ergänzt `cell_table` um `constraint_met` und setzt die Deutung der
 primären Kennzahl auf `nicht vergleichbar`, wenn ein beteiligtes System die Bedingung verfehlt. Ohne beides sind alle Tabellen
 Spalte für Spalte die des Hauptsweeps.
+
+Mit Block `constraint` prüft `load_sweep` zusätzlich je Lauf `hiro_config.json`: `cost_signal` muss `overshoot` und
+`overshoot_limit_frac` gleich `limit_frac` der Regel sein (sonst `mismatch`; fehlt oder ist die Datei unbrauchbar, `corrupt`).
+Ohne Block wird die Datei nicht gelesen.
+
+Der Exit-Code des Skripts bedeutet wie im Hauptsweep nur die Vollständigkeit der Zellen. Eine verfehlte Gültigkeitsbedingung
+ändert ihn nicht; sie steht in `constraint_met` und `comparable` (und in der Deutung `nicht vergleichbar`).
 """
 import hashlib
 import json
@@ -77,6 +84,32 @@ def run_columns(rule: dict) -> list[str]:
 def cell_columns(rule: dict) -> list[str]:
     """Spalten von `cell_table`: `CELL_COLUMNS`, dazu `constraint_met`, wenn die Regel einen Block `constraint` hat."""
     return CELL_COLUMNS + [CONSTRAINT_MET] if "constraint" in rule else list(CELL_COLUMNS)
+
+
+def _signal_problems(run_dir: Path, limit_frac: float) -> tuple[str, list[str]]:
+    """(Status, Gründe) der Prüfung, dass der Lauf mit dem Überschreitungssignal und dem festgelegten f trainiert wurde.
+
+    Nur mit Block `constraint`. `hiro_config.json` fehlt, ist unlesbar oder kein Objekt: `corrupt`. `cost_signal` ist nicht
+    `overshoot` (ein fehlender Schlüssel heißt Standardmodus, `HiroConfig.to_dict` lässt Standardwerte weg) oder
+    `overshoot_limit_frac` weicht von `limit_frac` ab (`math.isclose`, rel_tol 1e-9): `mismatch`. Sonst `("ok", [])`.
+    """
+    path = run_dir / "hiro_config.json"
+    if not path.is_file():
+        return "corrupt", [f"hiro_config.json fehlt: {path}"]
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return "corrupt", [f"hiro_config.json nicht lesbar: {type(error).__name__}: {error}"]
+    if not isinstance(config, dict):
+        return "corrupt", ["hiro_config.json ist kein JSON-Objekt"]
+    reasons = []
+    signal = config.get("cost_signal", "expected")
+    if signal != "overshoot":
+        reasons.append(f"cost_signal {signal!r} statt 'overshoot' (Lauf ohne --hiro-set cost_signal=overshoot gestartet?)")
+    found = config.get("overshoot_limit_frac")
+    if not _is_finite_number(found) or not math.isclose(found, limit_frac, rel_tol=1e-9):
+        reasons.append(f"overshoot_limit_frac {found!r} statt {limit_frac!r} (dem f der Regel)")
+    return "mismatch", reasons
 
 
 def csv_fingerprint(data: bytes) -> tuple[int, str]:
@@ -218,13 +251,15 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
       SHA-256 von `model.pt`, `total_steps` der `summary.json` ungleich `model_total_steps`),
     - `mismatch`: passt nicht zu Matrixzeile oder Regel (`n_episodes`, `seed_base`, `eval_version`, `steps` und `k`,
       `goal_scale`, `env_id`, wenn die Regel sie nennt),
-    - `ok`: sonst. Nennt die Regel `overshoot` in `metrics`, wird die Kennzahl für jeden sonst gültigen Lauf aus der
+    - `ok`: sonst (mit Block `constraint` der Regel zuvor noch `hiro_config.json`: `cost_signal` `overshoot` und
+      `overshoot_limit_frac` gleich `limit_frac`, sonst `mismatch`, fehlende oder unbrauchbare Datei `corrupt`). Nennt die Regel `overshoot` in `metrics`, wird die Kennzahl für jeden sonst gültigen Lauf aus der
       (geprüften) `eval_episodes.csv` berechnet; ist das nicht möglich (z. B. Spalte `cost` fehlt), ist der Lauf `corrupt`.
       Zuletzt müssen die `ok`-Läufe in `UNIFORM_KEYS` übereinstimmen; hat ein Schlüssel mehrere Werte, werden
       alle `ok`-Läufe `mismatch` (streng mit Absicht: welcher Lauf der falsche ist, lässt sich nicht entscheiden).
     """
     runs_dir = Path(runs_dir)
     columns = run_columns(rule)
+    settings = constraint_settings(rule)  # None ohne Block: dann wird hiro_config.json nicht gelesen
     rows, ok_contents = [], []
     for spec in expand_matrix(matrix):
         run_dir = runs_dir / spec.run_id
@@ -239,6 +274,10 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
                 if reasons := check():
                     status, reason = name, "; ".join(reasons)
                     break
+            if status == "ok" and settings is not None:
+                name, reasons = _signal_problems(run_dir, settings["limit_frac"])
+                if reasons:
+                    status, reason = name, "; ".join(reasons)
         extra = {}
         if status == "ok" and OVERSHOOT in columns:
             # Die Tabelle ist hier schon gegen Zeilenzahl und SHA-256 der eval_summary.json geprüft (`_table_problems`).
