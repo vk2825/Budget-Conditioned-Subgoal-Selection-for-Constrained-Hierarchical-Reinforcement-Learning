@@ -34,8 +34,8 @@ def _all(*parts):
 def test_committed_rule_has_the_registered_values():
     assert RULE == {
         "system": "hiro_baseline", "env_id": "SafetyPointGoal1-v0", "budget": 25.0, "episode_len": 1000,
-        "fractions": [0.1, 0.2, 0.4], "seeds": [300, 301, 302], "steps": 1_000_000, "runs_prefix": "overshoot_pilot_f",
-        "tolerance": 1.5, "min_seeds_ok": 2, "min_return": 3.0}
+        "fractions": [0.1, 0.2, 0.4], "seeds": [300, 301, 302], "steps": 1_000_000, "k": 25, "goal_scale": 0.75,
+        "budget_floor": -1.0, "runs_prefix": "overshoot_pilot_f", "tolerance": 1.5, "min_seeds_ok": 2, "min_return": 3.0}
 
 
 def test_chooses_smallest_admissible():
@@ -134,7 +134,13 @@ def test_runs_dir_name_avoids_float_noise():
 
 def test_expected_summary_names_system_budget_environment_and_episode_length():
     assert expected_summary(RULE) == {"algo": "hiro_baseline", "use_budget": False, "episode_len": 1000,
-                                      "env_id": "SafetyPointGoal1-v0"}
+                                      "env_id": "SafetyPointGoal1-v0",
+                                      "k": 25}
+
+
+def test_rule_agrees_with_the_hierarchy_config_of_the_main_sweep():
+    hiro = yaml.safe_load((REPO / "configs" / "hiro_k25.yaml").read_text(encoding="utf-8"))
+    assert hiro["k"] == RULE["k"] and math.isclose(hiro["goal_scale"], RULE["goal_scale"])
 
 
 # Konfiguration
@@ -168,9 +174,10 @@ def _write_runs(root: Path, frac, returns, overshoots, skip=(), summary_override
         (run / "summary.json").write_text(json.dumps({
             "final_return": ret, "final_cost": 20.0, "final_overshoot": over, "total_steps": steps, "budget": 25.0,
             "algo": "hiro_baseline", "use_budget": False, "episode_len": 1000, "env_id": "SafetyPointGoal1-v0",
-            "seed": seed, **(summary_overrides or {})}), encoding="utf-8")
+            "seed": seed, "k": 25, "goal_scale": 0.75, **(summary_overrides or {})}), encoding="utf-8")
         (run / "hiro_config.json").write_text(json.dumps({
-            "cost_signal": "overshoot", "overshoot_limit_frac": frac, **(hiro_overrides or {})}), encoding="utf-8")
+            "cost_signal": "overshoot", "overshoot_limit_frac": frac, "budget_floor": -1.0, **(hiro_overrides or {})}),
+            encoding="utf-8")
 
 
 def _evaluate(tmp_path, rule=None):
@@ -222,6 +229,8 @@ def test_script_without_admissible_fraction_exits_with_one_and_a_clear_message(t
     ({"use_budget": True}, None), ({"algo": "chrl"}, None), ({"env_id": "SafetyPointGoal2-v0"}, None),
     ({"episode_len": 500}, None), ({"budget": 10.0}, None), ({"total_steps": 999_999}, None), ({"seed": 5}, None),
     ({"final_overshoot": float("nan")}, None), ({"final_return": None}, None),
+    ({"k": 10, "goal_scale": 0.3}, None), ({"k": 10}, None), ({"goal_scale": 2.0}, None), ({"k": None}, None),
+    ({"goal_scale": None}, None), (None, {"budget_floor": None}), (None, {"budget_floor": -0.5}),
     (None, {"cost_signal": "expected"}), (None, {"overshoot_limit_frac": 0.3})])
 def test_a_run_that_does_not_belong_to_the_candidate_makes_the_result_provisional(tmp_path, summary_overrides, hiro_overrides):
     _write_runs(tmp_path, 0.1, [5.0] * 3, [1.0] * 3, summary_overrides=summary_overrides, hiro_overrides=hiro_overrides)
@@ -230,6 +239,16 @@ def test_a_run_that_does_not_belong_to_the_candidate_makes_the_result_provisiona
     process, result = _evaluate(tmp_path)
     assert process.returncode == 2, process.stdout + process.stderr
     assert result["incomplete"] == [0.1] and result["chosen"] == 0.2 and result["final"] is False
+
+
+def test_a_run_with_the_default_hierarchy_config_k10_is_rejected_with_the_reason(tmp_path):
+    # hiro.yaml (Standard von run_sweep.py): k 10, goal_scale 2,0 passen nicht zum Point (Eintrag 37)
+    _write_runs(tmp_path, 0.1, [5.0] * 3, [1.0] * 3, summary_overrides={"k": 10, "goal_scale": 2.0})
+    _write_runs(tmp_path, 0.2, [5.0] * 3, [1.0] * 3)
+    _write_runs(tmp_path, 0.4, [5.0] * 3, [1.0] * 3)
+    process, result = _evaluate(tmp_path)
+    assert process.returncode == 2 and result["incomplete"] == [0.1]
+    assert {p["reason"] for p in result["problems"] if p["frac"] == 0.1} == {"k ist 10, erwartet 25"}
 
 
 def test_a_missing_hiro_config_or_unreadable_summary_is_not_a_crash(tmp_path):

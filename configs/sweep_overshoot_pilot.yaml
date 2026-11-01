@@ -1,6 +1,8 @@
 # Pilot für die Grenze f des Überschreitungssignals (Regel: overshoot_pilot_rule.yaml): nur die Baseline, eine Zelle,
-# drei Seeds. Je Kandidat f ein eigener Aufruf von scripts/run_sweep.py mit eigenem --runs-dir overshoot_pilot_f<Prozent> und
-# --hiro-set cost_signal=overshoot --hiro-set overshoot_limit_frac=<f>. Die Seeds sind von allen anderen Läufen getrennt.
+# drei Seeds. Je Kandidat f ein eigener Aufruf von scripts/run_sweep.py mit eigenem --runs-dir overshoot_pilot_f<Prozent>,
+# --hiro-config configs/hiro_k25.yaml --hiro-set budget_floor=-1 --hiro-set cost_signal=overshoot
+# --hiro-set overshoot_limit_frac=<f> (wie der Hauptsweep). Die Seeds sind von allen anderen Läufen getrennt.
+# f wird danach für beide Systeme gleich übernommen; der Pilot tunt nicht CHRL.
 systems: [hiro_baseline]
 cells:
   - {budget: 25, episode_len: 1000}

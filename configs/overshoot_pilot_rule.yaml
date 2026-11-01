@@ -1,9 +1,13 @@
 # Vorab festgelegte Regel für die Wahl der Grenze f beim Überschreitungssignal (cost_signal=overshoot, Grenze = f * B).
 # Festgelegt 2026-11-01 (Protokoll Eintrag 56), vor dem Start der Läufe. Abgestimmt wird nur mit der Baseline, ohne CHRL:
-# gewählt wird die strengste (kleinste) Grenze, die noch lernt. Auswertung: scripts/evaluate_overshoot_pilot.py
+# gewählt wird die strengste (kleinste) Grenze, die noch lernt. f wird danach für beide Systeme gleich übernommen;
+# der Pilot tunt nicht CHRL. Auswertung: scripts/evaluate_overshoot_pilot.py
 # (nur aus summary.json und hiro_config.json der Läufe). Läufe starten mit
 #   scripts/run_sweep.py --config configs/sweep_overshoot_pilot.yaml --runs-dir runs/overshoot_pilot_f<Prozent>
+#       --hiro-config configs/hiro_k25.yaml --hiro-set budget_floor=-1
 #       --hiro-set cost_signal=overshoot --hiro-set overshoot_limit_frac=<f>
+# (dieselbe Hierarchie-Konfiguration wie der Hauptsweep: k und goal_scale kommen aus hiro_k25.yaml, nicht aus --hiro-set;
+# die Auswertung prüft k, goal_scale und budget_floor und weist Läufe mit anderen Werten zurück, z. B. mit hiro.yaml: k 10).
 # je Kandidat ein Ordner `<runs_prefix><Prozent>`, Prozent = f * 100 als ganze Zahl (0,1 -> f10, 0,2 -> f20, 0,4 -> f40).
 #
 # Ein f ist zulässig, wenn alle Läufe gültig sind, mindestens `min_seeds_ok` Seeds ein final_overshoot (Mittel des letzten
@@ -16,7 +20,10 @@ budget: 25.0
 episode_len: 1000
 fractions: [0.1, 0.2, 0.4]    # Kandidaten für f, Grenze = f * budget
 seeds: [300, 301, 302]        # getrennt von Sweep (0 bis 19), k-Vergleich (0 bis 2) und Goal2-Diagnose (100 bis 102)
-steps: 1000000                # Läufe mit weniger Schritten zählen nicht
+steps: 1000000                # mindestens so viele Trainingsschritte (total_steps >= steps), sonst zählt der Lauf nicht
+k: 25                         # Subziel-Intervall (summary.json), wie im Hauptsweep
+goal_scale: 0.75              # 0,03 m je Schritt mal k (summary.json, verglichen mit math.isclose)
+budget_floor: -1.0            # Untergrenze für b_t/B wie im Hauptsweep (hiro_config.json); die Baseline ignoriert b_t, die Konfiguration muss gleich sein
 runs_prefix: overshoot_pilot_f
 tolerance: 1.5                # final_overshoot darf tolerance * f * budget nicht überschreiten
 min_seeds_ok: 2               # so viele der 3 Seeds müssen die Grenze einhalten

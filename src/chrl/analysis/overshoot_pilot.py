@@ -29,6 +29,11 @@ def validate_rule(rule: dict) -> None:
     names = [runs_dir_name(f, rule) for f in fractions]  # prüft nebenbei, dass f * 100 ganzzahlig ist
     if len(set(names)) != len(names):
         raise ValueError(f"fractions ergibt doppelte Ordnernamen: {names}")
+    if not (isinstance(rule["k"], int) and not isinstance(rule["k"], bool) and rule["k"] > 0):
+        raise ValueError(f"k muss eine ganze Zahl > 0 sein, ist aber {rule['k']!r}")
+    for key in ("goal_scale", "budget_floor"):
+        if not (_is_number(rule[key]) and math.isfinite(rule[key])):
+            raise ValueError(f"{key} muss eine endliche Zahl sein, ist aber {rule[key]!r}")
     seeds = rule["seeds"]
     if not seeds or not all(isinstance(s, int) and not isinstance(s, bool) for s in seeds) or len(set(seeds)) != len(seeds):
         raise ValueError(f"seeds muss eine nichtleere Liste verschiedener ganzer Zahlen sein, ist aber {seeds!r}")
@@ -54,8 +59,12 @@ def run_id(seed: int, rule: dict) -> str:
 
 
 def expected_summary(rule: dict) -> dict:
-    """Werte, die die `summary.json` jedes Laufs haben muss (System, Budget-Eingabe, Episodenlänge, Umgebung)."""
-    return {"algo": rule["system"], "use_budget": False, "episode_len": rule["episode_len"], "env_id": rule["env_id"]}
+    """Werte, die die `summary.json` jedes Laufs haben muss (System, Budget-Eingabe, Episodenlänge, Umgebung, k).
+
+    `goal_scale` (Gleitkommazahl) und `budget_floor` (steht in `hiro_config.json`) prüft `run_problem` mit `isclose`.
+    """
+    return {"algo": rule["system"], "use_budget": False, "episode_len": rule["episode_len"], "env_id": rule["env_id"],
+            "k": rule["k"]}
 
 
 def _matches(found, wanted) -> bool:
@@ -66,7 +75,8 @@ def run_problem(summary, hiro_config, frac: float, seed: int, rule: dict) -> str
     """Grund, warum ein Lauf nicht zu Kandidat `frac` und `seed` gehört oder unbrauchbar ist (None = gültig).
 
     Der Ordnername allein sagt nichts darüber, mit welcher Konfiguration gelaufen wurde: `summary.json` muss zu System,
-    Budget, Episodenlänge, Umgebung, Seed und Schrittzahl passen, `hiro_config.json` zu `cost_signal=overshoot` mit diesem f.
+    Budget, Episodenlänge, Umgebung, k, goal_scale, Seed und Schrittzahl passen, `hiro_config.json` zu `cost_signal=overshoot`
+    mit diesem f und zur Untergrenze `budget_floor` (dieselbe Hierarchie-Konfiguration wie im Hauptsweep).
     """
     if not isinstance(summary, dict):
         return "summary.json ist kein Objekt"
@@ -77,6 +87,8 @@ def run_problem(summary, hiro_config, frac: float, seed: int, rule: dict) -> str
         return f"budget ist {summary.get('budget')!r}, erwartet {rule['budget']!r}"
     if not _is_number(summary.get("total_steps")) or summary["total_steps"] < rule["steps"]:
         return f"total_steps ist {summary.get('total_steps')!r}, erwartet mindestens {rule['steps']}"
+    if not _is_number(summary.get("goal_scale")) or not math.isclose(summary["goal_scale"], rule["goal_scale"], rel_tol=1e-9):
+        return f"goal_scale ist {summary.get('goal_scale')!r}, erwartet {rule['goal_scale']!r}"
     for key in ("final_return", "final_overshoot"):
         if not _is_number(summary.get(key)) or not math.isfinite(summary[key]):
             return f"{key} ist nicht endlich oder fehlt ({summary.get(key)!r})"
@@ -85,6 +97,9 @@ def run_problem(summary, hiro_config, frac: float, seed: int, rule: dict) -> str
     found = hiro_config.get("overshoot_limit_frac")
     if not _is_number(found) or not math.isclose(found, frac, rel_tol=1e-9):
         return f"overshoot_limit_frac ist {found!r}, erwartet {frac!r}"
+    floor = hiro_config.get("budget_floor")
+    if not _is_number(floor) or not math.isclose(floor, rule["budget_floor"], rel_tol=1e-9):
+        return f"budget_floor ist {floor!r}, erwartet {rule['budget_floor']!r}"
     return None
 
 
