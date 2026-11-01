@@ -20,7 +20,7 @@ import yaml
 from chrl.analysis.overshoot import episode_overshoot
 from chrl.analysis.sweep_tables import (CELL_COLUMNS, PAIRED_COLUMNS, RUN_COLUMNS, SCALING_COLUMNS, cell_table,
                                         constraint_settings, label_paired, label_scaling, load_sweep, paired_difference,
-                                        scaling_difference)
+                                        scaling_difference, scaling_is_primary, scaling_role)
 from chrl.launch.matrix import expand_matrix
 from test_sweep_tables import TABLES, _sha, _summary
 
@@ -151,7 +151,7 @@ def test_committed_overshoot_rule_has_the_registered_values():
                 "rq2_length_cells": [],
                 "scaling_pairs": [{"name": "budget_10_vs_25", "a": {"budget": 10, "episode_len": 1000},
                                    "b": {"budget": 25, "episode_len": 1000}}],
-                "min_seeds": 5, "steps": 2_500_000, "k": 25, "goal_scale": 0.75,
+                "min_seeds": 5, "steps": 2_500_000, "k": 25, "goal_scale": 0.75, "scaling_primary": False,
                 "constraint": {"metric": "overshoot", "limit_frac": None, "tolerance": 1.5}}
     assert COMMITTED_RULE == expected
 
@@ -331,11 +331,15 @@ def test_constraint_not_met_marks_paired_not_comparable(tmp_path):
     assert _met(cells, "hiro_baseline", 25.0) and not _met(cells, "chrl", 25.0)
     primary = _primary(paired, budget=25.0)
     assert primary["reading"] == "nicht vergleichbar" and primary["role"] == "primär"
-    assert primary["effect"]  # der Effekt wäre da, die Deutung nennt ihn wegen der Bedingung nicht
+    assert primary["effect"]  # `effect` bleibt die reine Statistik (der Effekt wäre da) ...
+    assert not primary["comparable"]  # ... und `comparable` ist das Tor
     # die Zelle B=10 ist in Ordnung (beide 1,0 <= 3,0), ihre Zeile bleibt lesbar
     assert _primary(paired, budget=10.0)["reading"] == "CHRL besser als Baseline"
     # die Skalierungszeile für den Return enthält die Zelle B=25: ebenfalls nicht vergleichbar
-    assert _primary(scaling)["reading"] == "nicht vergleichbar" and _primary(scaling)["role"] == "primär"
+    assert _primary(scaling)["reading"] == "nicht vergleichbar" and not _primary(scaling)["comparable"]
+    assert _primary(paired, budget=10.0)["comparable"]  # nur die gesperrten Zeilen sind False
+    assert paired[paired["metric"] != "ret"]["comparable"].all() and scaling[scaling["metric"] != "ret"]["comparable"].all()
+    assert _primary(scaling)["role"] == "beschreibend"  # scaling_primary: false in der Regel
     # Kennzahlen, die nicht primary_metric sind, behalten ihre Deutung
     others = paired[paired["metric"] != "ret"]
     assert not (others["reading"] == "nicht vergleichbar").any()
@@ -370,9 +374,9 @@ def test_the_numbers_of_the_paired_table_do_not_depend_on_the_condition(tmp_path
     _write_all(tmp_path, extra=lambda spec: 10.0 if spec.system == "chrl" else 1.0)
     runs, cells, paired, scaling = _tables(tmp_path)
     plain = pd.concat([paired_difference(runs, metric, RULE) for metric in RULE["metrics"]], ignore_index=True)
-    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading"]
+    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading", "comparable"]
     assert paired[PAIRED_COLUMNS].equals(plain)
-    assert list(scaling.columns) == SCALING_COLUMNS + ["role", "reading"]
+    assert list(scaling.columns) == SCALING_COLUMNS + ["role", "reading", "comparable"]
 
 
 def test_labelling_with_a_constraint_but_without_the_cell_table_is_an_error(tmp_path):
@@ -387,10 +391,10 @@ def test_labelling_with_a_constraint_but_without_the_cell_table_is_an_error(tmp_
 
 # ---------- Skript ----------
 
-def _run_script(tmp_path, runs_dir, rule):
+def _run_script(tmp_path, runs_dir, rule, matrix_content=None):
     out = tmp_path / "out"
     matrix, rule_file = tmp_path / "matrix.yaml", tmp_path / "rule.yaml"
-    matrix.write_text(yaml.safe_dump(MATRIX), encoding="utf-8")
+    matrix.write_text(yaml.safe_dump(matrix_content or MATRIX), encoding="utf-8")
     rule_file.write_text(yaml.safe_dump(rule), encoding="utf-8")
     command = [sys.executable, str(SCRIPT), "--runs-dir", str(runs_dir), "--out-dir", str(out), "--matrix", str(matrix),
                "--rule", str(rule_file)]
@@ -408,13 +412,25 @@ def test_the_script_writes_the_overshoot_columns_and_prints_the_condition(tmp_pa
     cells = pd.read_csv(out / "sweep_cells.csv")
     assert list(cells.columns) == CELL_COLUMNS + ["constraint_met"]
     paired = pd.read_csv(out / "sweep_paired.csv")
-    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading"]
+    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading", "comparable"]
     assert paired[(paired["metric"] == "ret") & (paired["budget"] == 25.0)]["reading"].iloc[0] == "nicht vergleichbar"
     scaling = pd.read_csv(out / "sweep_scaling.csv")
     assert scaling[scaling["metric"] == "ret"]["reading"].iloc[0] == "nicht vergleichbar"
     assert "Bedingung" in process.stdout and "verfehlt" in process.stdout and "erfüllt" in process.stdout
     assert "overshoot (Begleiter)" in process.stdout
     assert "Deutung: nicht vergleichbar" in process.stdout
+    assert not paired[(paired["metric"] == "ret") & (paired["budget"] == 25.0)]["comparable"].iloc[0]
+    assert scaling["comparable"].tolist() == [False, True, True, True]
+    assert not scaling["primary"].any() and scaling["role"].tolist()[0] == "beschreibend"
+    lines = [line.strip() for line in process.stdout.splitlines()]
+    ret_line = next(line for line in lines if line.startswith("ret (primär)"))
+    assert "Effekt: nicht bewertet (Bedingung verfehlt)" in ret_line
+    assert "Effekt: ja" not in ret_line and "Effekt: nein" not in ret_line
+    scaling_line = next(line for line in lines if line.startswith("budget_10_vs_25 ret"))
+    assert "(beschreibend)" in scaling_line and "(primär)" not in scaling_line
+    assert "Effekt: nicht bewertet (Bedingung verfehlt)" in scaling_line
+    cost_line = next(line for line in lines if line.startswith("cost (Begleiter)"))
+    assert "nicht bewertet" not in cost_line  # Begleiter sind nicht gesperrt
 
 
 def test_the_script_aborts_before_writing_when_the_limit_fraction_is_missing(tmp_path):
@@ -424,3 +440,99 @@ def test_the_script_aborts_before_writing_when_the_limit_fraction_is_missing(tmp
     process, out = _run_script(tmp_path, runs, rule)
     assert process.returncode == 2 and "limit_frac fehlt" in process.stderr and "Läufe:" not in process.stdout
     assert not any((out / name).exists() for name in OUTPUTS)
+
+
+# ---------- unvollständige Zeilen behalten ihre Lesart, Richtung der Bedingungskennzahl ----------
+
+def test_incomplete_rows_keep_their_reading_but_the_gate_still_closes(tmp_path):
+    # CHRL in B=25 hält die Grenze nicht ein; nur 2 Seeds haben ein CHRL-Paar, verlangt sind 5
+    for spec in expand_matrix(MATRIX):
+        if spec.system == "chrl" and spec.budget == 25.0 and spec.seed not in (200, 201):
+            continue
+        _write_run(tmp_path, spec, 10.0 if (spec.system == "chrl" and spec.budget == 25.0) else 1.0, _ret(spec))
+    _, cells, paired, scaling = _tables(tmp_path)
+    assert not _met(cells, "chrl", 25.0)
+    row = _primary(paired, budget=25.0)
+    assert row["reading"] == "unvollständig (2 Paare, verlangt 5): keine Aussage" and not row["comparable"]
+    assert "unvollständig" in _primary(scaling)["reading"] or _primary(scaling)["reading"] == "keine Paare"
+    assert not _primary(scaling)["comparable"]
+
+
+def test_a_cell_without_pairs_reads_no_pairs_not_not_comparable(tmp_path):
+    skip = {s.run_id for s in expand_matrix(MATRIX) if s.system == "chrl" and s.budget == 25.0}
+    for spec in expand_matrix(MATRIX):
+        if spec.run_id not in skip:
+            _write_run(tmp_path, spec, 0.0, _ret(spec))
+    _, _, paired, _ = _tables(tmp_path)
+    row = _primary(paired, budget=25.0)
+    assert row["reading"] == "keine Paare" and not row["comparable"]
+
+
+@pytest.mark.parametrize("better", [
+    {"ret": "higher", "cost": "lower", "satisfaction_rate": "higher", "overshoot": "higher"},
+    {"ret": "higher", "cost": "lower", "satisfaction_rate": "higher"},
+    None,
+])
+def test_constraint_settings_requires_a_metric_where_lower_is_better(better):
+    rule = {key: value for key, value in RULE.items() if key != "better"}
+    if better is not None:
+        rule["better"] = better
+    with pytest.raises(ValueError, match="lower"):
+        constraint_settings(rule)
+
+
+# ---------- scaling_primary ----------
+
+def test_scaling_role_is_descriptive_only_with_scaling_primary_false():
+    assert scaling_role("ret", RULE) == "beschreibend"
+    assert scaling_role("cost", RULE) == "Begleiter"
+    assert scaling_role("ret", {**RULE, "scaling_primary": True}) == "primär"
+    assert scaling_role("ret", {k: v for k, v in RULE.items() if k != "scaling_primary"}) == "primär"  # Standard
+
+
+@pytest.mark.parametrize("value", ["false", 0, 1, None, [False]])
+def test_scaling_primary_must_be_a_bool(value):
+    with pytest.raises(ValueError, match="scaling_primary"):
+        scaling_is_primary({**RULE, "scaling_primary": value})
+    with pytest.raises(ValueError, match="scaling_primary"):
+        scaling_role("ret", {**RULE, "scaling_primary": value})
+
+
+def test_the_script_aborts_when_scaling_primary_is_not_a_bool(tmp_path):
+    runs = tmp_path / "runs"
+    _write_all(runs)
+    process, out = _run_script(tmp_path, runs, {**RULE, "scaling_primary": "nein"})
+    assert process.returncode == 2 and "scaling_primary" in process.stderr and "Läufe:" not in process.stdout
+    assert not any((out / name).exists() for name in OUTPUTS)
+
+
+def test_an_incomplete_scaling_row_changes_the_exit_code_by_default_but_not_with_scaling_primary_false(
+        tmp_path, monkeypatch):
+    """Je System und Zelle 5 gültige Seeds und je Zelle 5 Paare, aber die Seeds der vier Kombinationen überschneiden sich
+    nicht: nur die Skalierungszeile hat keine Paare. Fehlende Läufe zählt schon der Lauf-Status; darum liefert eine
+    nachgestellte Tabelle alle vorhandenen Zeilen mit Status ok und lässt nur einzelne Seeds weg."""
+    module = _script_module()
+    drop = {("hiro_baseline", 10.0): range(200, 205), ("chrl", 25.0): range(205, 210)}
+    rows = [{"run_id": spec.run_id, "system": spec.system, "budget": spec.budget, "episode_len": spec.episode_len,
+             "seed": spec.seed, "status": "ok", "reason": "", "ret": 5.0 + 0.1 * spec.seed + (spec.system == "chrl"),
+             "cost": 20.0, "satisfaction_rate": 0.5, "overshoot": 1.0}
+            for spec in expand_matrix(COMMITTED_MATRIX) if spec.seed not in drop.get((spec.system, spec.budget), ())]
+    monkeypatch.setattr(module, "load_sweep", lambda runs_dir, matrix, rule: pd.DataFrame(rows, columns=RUN_COLUMNS + ["overshoot"]))
+    matrix_file, rule_file = tmp_path / "matrix.yaml", tmp_path / "rule.yaml"
+    matrix_file.write_text(yaml.safe_dump(COMMITTED_MATRIX), encoding="utf-8")
+    (tmp_path / "runs").mkdir()
+
+    def args(rule):
+        rule_file.write_text(yaml.safe_dump(rule), encoding="utf-8")
+        return type("Args", (), {"runs_dir": tmp_path / "runs", "matrix": matrix_file, "rule": rule_file,
+                                 "out_dir": tmp_path / "out", "allow_incomplete": False})()
+
+    default_rule = {key: value for key, value in RULE.items() if key != "scaling_primary"}
+    assert module.summarize(args(default_rule)) == 1
+    scaling = pd.read_csv(tmp_path / "out" / "sweep_scaling.csv")
+    assert scaling.loc[scaling["metric"] == "ret", "n_pairs"].iloc[0] == 0 and scaling["primary"].iloc[0]
+    assert not pd.read_csv(tmp_path / "out" / "sweep_cells.csv")["incomplete"].any()  # sonst wäre der Test wertlos
+    assert not pd.read_csv(tmp_path / "out" / "sweep_paired.csv")["incomplete"].any()
+    assert module.summarize(args({**RULE, "scaling_primary": False})) == 0
+    scaling = pd.read_csv(tmp_path / "out" / "sweep_scaling.csv")
+    assert scaling.loc[scaling["metric"] == "ret", "role"].iloc[0] == "beschreibend" and not scaling["primary"].any()

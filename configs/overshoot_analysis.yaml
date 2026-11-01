@@ -31,6 +31,9 @@ env_id: SafetyPointGoal1-v0
 # Gültigkeitsbedingung: Mittel der Kennzahl `metric` über die gültigen Seeds eines Systems in einer Zelle höchstens
 # tolerance * limit_frac * B dieser Zelle (Gleichheit zählt als erfüllt). Verfehlt eines der beiden Systeme sie, ist die
 # Deutung der primären Kennzahl in dieser Zelle "nicht vergleichbar" (Skalierungszeile: eine der vier Kombinationen).
+# In sweep_paired.csv und sweep_scaling.csv gilt: `effect` ist die reine Statistik, `comparable` das Tor (False in den Zeilen
+# des Returns, deren Zelle die Bedingung verfehlt; die Konsole schreibt dort "Effekt: nicht bewertet"). Die Bedingung braucht
+# eine Kennzahl, die für CHRL kleiner besser ist (better: lower).
 constraint: {metric: overshoot, limit_frac: null, tolerance: 1.5}   # limit_frac: null = Platzhalter bis zum Pilot (siehe oben)
 
 # Zellen der Fragestellungen (alle müssen in configs/sweep_overshoot.yaml stehen und zusammen die ganze Matrix abdecken):
@@ -39,8 +42,10 @@ rq2_budget_cells:             # Skalierung mit dem Budget (T = 1000)
   - {budget: 10, episode_len: 1000}
   - {budget: 25, episode_len: 1000}
 rq2_length_cells: []          # keine Längenachse in diesem Experiment
-# Skalierungstest (Differenz der Differenzen, CHRL minus Baseline, Zelle b gegen Zelle a, seed-gepaart). Die Tabelle
-# sweep_scaling.csv trägt für den Return die Rolle "primär" (so beschriftet es das Werkzeug), das vorab festgelegte Urteil
-# dieses Experiments bleibt aber allein der Return in rq1_cell; die Skalierungszeile wird nur beschreibend berichtet.
+# Skalierungstest (Differenz der Differenzen, CHRL minus Baseline, Zelle b gegen Zelle a, seed-gepaart). Das vorab festgelegte
+# Urteil dieses Experiments ist genau eines: der Return in rq1_cell. Das Budget-Paar ist hier nur beschreibend:
+# `scaling_primary: false` macht die Skalierungszeile des Returns beschreibend (Rolle in sweep_scaling.csv, Konsole,
+# Exit-Code); ohne den Schlüssel gälte sie wie im Hauptsweep als primär.
+scaling_primary: false
 scaling_pairs:
   - {name: budget_10_vs_25, a: {budget: 10, episode_len: 1000}, b: {budget: 25, episode_len: 1000}}

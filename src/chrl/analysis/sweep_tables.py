@@ -66,6 +66,7 @@ ROLE_PRIMARY, ROLE_COMPANION, ROLE_DESCRIPTIVE = "primär", "Begleiter", "beschr
 OVERSHOOT = "overshoot"  # zusätzliche Kennzahl aus eval_episodes.csv, nur wenn die Regel sie in metrics nennt
 CONSTRAINT_MET = "constraint_met"  # Spalte von cell_table, nur mit Block `constraint` in der Regel
 NOT_COMPARABLE = "nicht vergleichbar"  # Deutung der primären Kennzahl, wenn ein beteiligtes System die Bedingung verfehlt
+COMPARABLE = "comparable"  # Spalte von paired/scaling, nur mit Block `constraint`: False = Bedingung verfehlt (Tor)
 
 
 def run_columns(rule: dict) -> list[str]:
@@ -302,7 +303,7 @@ def constraint_settings(rule: dict) -> dict | None:
 
     Die Bedingung lautet: Mittel von `metric` über die gültigen Seeds eines Systems in einer Zelle höchstens
     `tolerance * limit_frac * budget`. Fehler (`ValueError`): kein Block der Form Zuordnung, unbekannter Schlüssel, `metric`
-    steht nicht in `metrics`, `limit_frac` fehlt oder ist `null` (der Pilot muss zuerst ausgewertet werden, es gibt keinen
+    steht nicht in `metrics` oder hat in `better` nicht die Richtung `lower`, `limit_frac` fehlt oder ist `null` (der Pilot muss zuerst ausgewertet werden, es gibt keinen
     stillen Ersatzwert), `limit_frac` oder `tolerance` keine endliche Zahl größer 0.
     """
     if "constraint" not in rule:
@@ -315,6 +316,9 @@ def constraint_settings(rule: dict) -> dict | None:
     metric = block.get("metric")
     if metric not in rule["metrics"]:
         raise ValueError(f"constraint: metric {metric!r} steht nicht in metrics {rule['metrics']}")
+    if rule.get("better", {}).get(metric) != "lower":
+        raise ValueError(f"constraint: metric {metric!r} muss in better die Richtung lower haben (kleiner ist besser), "
+                         f"gefunden {rule.get('better', {}).get(metric)!r}")
     if block.get("limit_frac") is None:
         raise ValueError("constraint: limit_frac fehlt, der Pilot muss zuerst ausgewertet werden "
                          "(configs/overshoot_pilot_rule.yaml), dann wird der Wert in einem eigenen Commit eingetragen")
@@ -492,9 +496,21 @@ def paired_role(metric: str, budget: float, episode_len: int, rule: dict) -> str
     return _role(metric, rule, float(budget) == float(rq1["budget"]) and int(episode_len) == int(rq1["episode_len"]))
 
 
+def scaling_is_primary(rule: dict) -> bool:
+    """Ob die Skalierungszeile der `primary_metric` ein primäres Urteil ist (optionaler Schlüssel `scaling_primary` der
+    Regel, Standard `True`). Mit `False` ist sie beschreibend, auch für Exit-Code und Konsole des Skripts; das Folgeexperiment
+    mit dem Überschreitungssignal hat genau ein Urteil (den Return in `rq1_cell`). Ein Wert, der kein bool ist, ist ein Fehler."""
+    value = rule.get("scaling_primary", True)
+    if not isinstance(value, bool):
+        raise ValueError(f"scaling_primary muss true oder false sein: {value!r}")
+    return value
+
+
 def scaling_role(metric: str, rule: dict) -> str:
-    """Rolle einer Zeile von `sweep_scaling.csv`: `primär` für `primary_metric`, `Begleiter` für `safety_metrics`, eine
-    andere Kennzahl ist beschreibend."""
+    """Rolle einer Zeile von `sweep_scaling.csv`: `primär` für `primary_metric` (mit `scaling_primary: false` in der Regel
+    `beschreibend`), `Begleiter` für `safety_metrics`, eine andere Kennzahl ist beschreibend."""
+    if metric == rule["primary_metric"] and not scaling_is_primary(rule):
+        return ROLE_DESCRIPTIVE
     return _role(metric, rule)
 
 
@@ -514,23 +530,34 @@ def _both_systems_meet(met: dict, *cells: tuple[float, int]) -> bool:
 
 
 def _label(table: pd.DataFrame, kind: str, mean_column: str, roles: list[str], rule: dict,
-           not_comparable: list[bool]) -> pd.DataFrame:
-    readings = [NOT_COMPARABLE if blocked and row["metric"] == rule["primary_metric"] else
-                reading(kind, row[mean_column], bool(row["effect"]), bool(row["incomplete"]), int(row["n_pairs"]),
-                        rule["better"][row["metric"]], rule["min_seeds"])
-                for blocked, (_, row) in zip(not_comparable, table.iterrows())]
-    return table.assign(role=roles, reading=readings)
+           cell_blocked: list[bool] | None) -> pd.DataFrame:
+    """`cell_blocked` (None: kein Block `constraint`) sagt je Zeile, ob die Bedingung in der Zelle verfehlt ist. Daraus folgt
+    für die primäre Kennzahl `comparable = False` (Tor, nur mit Block als Spalte) und, außer die Zeile ist unvollständig
+    (`keine Paare`/`unvollständig` gelten weiter), die Deutung `nicht vergleichbar`. `effect` bleibt die reine Statistik."""
+    readings, comparable = [], []
+    for position, (_, row) in enumerate(table.iterrows()):
+        blocked = cell_blocked is not None and cell_blocked[position] and row["metric"] == rule["primary_metric"]
+        comparable.append(not blocked)
+        if blocked and not bool(row["incomplete"]):
+            readings.append(NOT_COMPARABLE)
+        else:
+            readings.append(reading(kind, row[mean_column], bool(row["effect"]), bool(row["incomplete"]),
+                                    int(row["n_pairs"]), rule["better"][row["metric"]], rule["min_seeds"]))
+    labelled = table.assign(role=roles, reading=readings)
+    return labelled if cell_blocked is None else labelled.assign(**{COMPARABLE: comparable})
 
 
 def label_paired(paired: pd.DataFrame, rule: dict, cells: pd.DataFrame | None = None) -> pd.DataFrame:
     """Kopie der Tabelle von `paired_difference` mit den Spalten `role` und `reading` am Ende.
 
-    Hat die Regel einen Block `constraint`, braucht die Funktion die Tabelle von `cell_table` (`cells`): die Deutung der
-    primären Kennzahl ist dann `nicht vergleichbar`, wenn in der Zelle der Zeile eines der beiden Systeme `constraint_met`
-    verfehlt (Rolle und Zahlen bleiben). Ohne Block ist `cells` ohne Wirkung.
+    Hat die Regel einen Block `constraint`, braucht die Funktion die Tabelle von `cell_table` (`cells`) und ergänzt die
+    Spalte `comparable` (das Tor): sie ist False in den Zeilen der primären Kennzahl, in deren Zelle eines der beiden Systeme
+    `constraint_met` verfehlt, sonst True. Die Deutung dieser Zeilen ist `nicht vergleichbar`, außer sie sind unvollständig
+    (dann gelten `keine Paare`/`unvollständig`). `effect` bleibt die reine Statistik, Rolle und Zahlen ändern sich nicht.
+    Ohne Block ist `cells` ohne Wirkung und es gibt keine Spalte `comparable`.
     """
     roles = [paired_role(row["metric"], row["budget"], row["episode_len"], rule) for _, row in paired.iterrows()]
-    blocked = [False] * len(paired)
+    blocked = None
     if constraint_settings(rule) is not None:
         met = _constraint_lookup(cells)
         blocked = [not _both_systems_meet(met, (row["budget"], row["episode_len"])) for _, row in paired.iterrows()]
@@ -539,10 +566,10 @@ def label_paired(paired: pd.DataFrame, rule: dict, cells: pd.DataFrame | None = 
 
 def label_scaling(scaling: pd.DataFrame, rule: dict, cells: pd.DataFrame | None = None) -> pd.DataFrame:
     """Kopie der Tabelle von `scaling_difference` mit den Spalten `role` und `reading` am Ende (nach `primary`, falls
-    vorhanden). Mit Block `constraint` in der Regel wie bei `label_paired`: die Deutung der primären Kennzahl ist
-    `nicht vergleichbar`, wenn eine der vier Kombinationen aus System und Zelle (a, b) die Bedingung verfehlt."""
+    vorhanden). Mit Block `constraint` in der Regel wie bei `label_paired` (Spalte `comparable`, Deutung): maßgeblich ist, ob
+    eine der vier Kombinationen aus System und Zelle (a, b) die Bedingung verfehlt."""
     roles = [scaling_role(metric, rule) for metric in scaling["metric"]]
-    blocked = [False] * len(scaling)
+    blocked = None
     if constraint_settings(rule) is not None:
         met = _constraint_lookup(cells)
         blocked = [not _both_systems_meet(met, (row["budget_a"], row["episode_len_a"]),
