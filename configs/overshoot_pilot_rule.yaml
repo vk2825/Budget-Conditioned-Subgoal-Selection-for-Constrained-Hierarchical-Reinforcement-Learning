@@ -1,0 +1,25 @@
+# Vorab festgelegte Regel für die Wahl der Grenze f beim Überschreitungssignal (cost_signal=overshoot, Grenze = f * B).
+# Festgelegt 2026-11-01 (Protokoll Eintrag 56), vor dem Start der Läufe. Abgestimmt wird nur mit der Baseline, ohne CHRL:
+# gewählt wird die strengste (kleinste) Grenze, die noch lernt. Auswertung: scripts/evaluate_overshoot_pilot.py
+# (nur aus summary.json und hiro_config.json der Läufe). Läufe starten mit
+#   scripts/run_sweep.py --config configs/sweep_overshoot_pilot.yaml --runs-dir runs/overshoot_pilot_f<Prozent>
+#       --hiro-set cost_signal=overshoot --hiro-set overshoot_limit_frac=<f>
+# je Kandidat ein Ordner `<runs_prefix><Prozent>`, Prozent = f * 100 als ganze Zahl (0,1 -> f10, 0,2 -> f20, 0,4 -> f40).
+#
+# Ein f ist zulässig, wenn alle Läufe gültig sind, mindestens `min_seeds_ok` Seeds ein final_overshoot (Mittel des letzten
+# Fünftels) <= tolerance * f * B haben (Gleichheit zählt als eingehalten) und der mittlere final_return über alle gültigen
+# Läufe dieses f mindestens `min_return` beträgt (auch ein Seed außerhalb der Grenze zählt im Mittel mit).
+# Gewählt wird das kleinste zulässige f. Ist keines zulässig, gibt es keinen Ausweichwert; die Entscheidung liegt bei Vanessa.
+system: hiro_baseline         # nur die Baseline, kein CHRL
+env_id: SafetyPointGoal1-v0   # Läufe aus einer anderen Umgebung zählen nicht
+budget: 25.0
+episode_len: 1000
+fractions: [0.1, 0.2, 0.4]    # Kandidaten für f, Grenze = f * budget
+seeds: [300, 301, 302]        # getrennt von Sweep (0 bis 19), k-Vergleich (0 bis 2) und Goal2-Diagnose (100 bis 102)
+steps: 1000000                # Läufe mit weniger Schritten zählen nicht
+runs_prefix: overshoot_pilot_f
+tolerance: 1.5                # final_overshoot darf tolerance * f * budget nicht überschreiten
+min_seeds_ok: 2               # so viele der 3 Seeds müssen die Grenze einhalten
+# Lernschwelle: etwa die Hälfte des Baseline-Returns bei k = 25 nach 1 Mio Schritten (5,80, Protokoll Eintrag 50); eine
+# Zufallspolitik liegt bei etwa 0,05. Vor der Anwendung von Vanessa zu bestätigen.
+min_return: 3.0
