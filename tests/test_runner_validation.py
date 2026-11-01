@@ -55,6 +55,12 @@ def test_zero_wall_time_is_reported(tmp_path):
     assert validate_summary(summary, expected_steps=1000)
 
 
+def test_nonfinite_final_overshoot_is_reported_but_a_missing_one_is_fine():
+    assert validate_summary(GOOD, 1000) == []
+    assert validate_summary({**GOOD, "final_overshoot": 1.5}, 1000) == []
+    assert validate_summary({**GOOD, "final_overshoot": float("nan")}, 1000)
+
+
 def test_final_overshoot_only_when_the_column_exists(tmp_path):
     csv = _write_csv(tmp_path, 10)
     assert "final_overshoot" not in summarize_progress(csv, budget=25.0)

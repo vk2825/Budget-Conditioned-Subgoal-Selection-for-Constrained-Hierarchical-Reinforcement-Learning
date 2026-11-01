@@ -193,6 +193,14 @@ def test_cost_signal_validation(overrides):
         load_hiro_config(CONFIGS / "hiro.yaml", overrides)
 
 
+def test_overshoot_limit_frac_without_overshoot_mode_is_rejected():
+    # Ein vergessenes cost_signal=overshoot wuerde sonst still im Modus expected trainieren.
+    with pytest.raises(ValueError, match="overshoot_limit_frac"):
+        load_hiro_config(CONFIGS / "hiro.yaml", {"overshoot_limit_frac": 0.2})
+    with pytest.raises(ValueError, match="overshoot_limit_frac"):
+        dataclasses.replace(HIRO, overshoot_limit_frac=0.2)
+
+
 def test_cost_signal_validation_also_covers_direct_construction():
     with pytest.raises(ValueError):
         dataclasses.replace(HIRO, cost_signal="overshoot")

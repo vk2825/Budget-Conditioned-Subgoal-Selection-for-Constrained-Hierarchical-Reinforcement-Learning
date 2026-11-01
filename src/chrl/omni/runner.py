@@ -110,6 +110,13 @@ def validate_summary(summary: dict, expected_steps: int) -> list[str]:
             ok = False
         if not ok:
             problems.append(f"{key} ist nicht endlich oder fehlt ({summary.get(key)!r})")
+    if "final_overshoot" in summary:  # nur im Modus cost_signal=overshoot vorhanden
+        try:
+            ok = math.isfinite(float(summary["final_overshoot"]))
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            problems.append(f"final_overshoot ist nicht endlich ({summary['final_overshoot']!r})")
     if summary.get("total_steps", 0) < expected_steps:
         problems.append(f"nur {summary.get('total_steps')} von {expected_steps} Schritten trainiert")
     return problems

@@ -151,7 +151,7 @@ def test_a_segment_at_negative_budget_counts_its_full_cost_as_overshoot():
     assert segs[1].overshoot == pytest.approx(2.0)
 
 
-def test_overshoot_uses_true_budget_not_floor():
-    # Gesamtkosten 3 * B: die Summe bleibt 2 * B, das Signal liest das echte Restbudget und keine begrenzte Eingabe.
+def test_overshoot_telescopes_to_twice_the_budget_for_triple_cost():
+    # Zweiter Teleskopfall: Gesamtkosten 3 * B ergeben die Summe 2 * B. Die Pruefung mit budget_floor liegt in test_train_hiro.py.
     segs = _segments([3, 3, 3, 3], budget=4.0, k=1)
     assert sum(seg.overshoot for seg in segs) == pytest.approx(8.0)

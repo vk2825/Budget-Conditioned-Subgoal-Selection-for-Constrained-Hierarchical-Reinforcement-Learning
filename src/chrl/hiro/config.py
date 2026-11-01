@@ -9,6 +9,7 @@ from chrl.config import load_config
 _RANGES = {
     "k": (1, True), "goal_scale": (0.0, False), "relabel_candidates": (0, True), "relabel_std": (0.0, False),
 }
+_COST_SIGNALS = ("expected", "overshoot")
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,10 @@ class HiroConfig:
         frac = self.overshoot_limit_frac
         if self.cost_signal == "overshoot" and frac is None:
             raise ValueError("Hierarchie-Konfiguration: cost_signal=overshoot braucht overshoot_limit_frac")
+        if self.cost_signal == "expected" and frac is not None:
+            raise ValueError(
+                "Hierarchie-Konfiguration: overshoot_limit_frac ist gesetzt, aber cost_signal ist 'expected' "
+                "(fehlt --hiro-set cost_signal=overshoot?)")
         if frac is not None and not (math.isfinite(frac) and frac > 0):
             raise ValueError(f"Hierarchie-Konfiguration: overshoot_limit_frac={frac} muss eine endliche Zahl > 0 sein (oder fehlen)")
 
@@ -48,7 +53,6 @@ class HiroConfig:
 
 
 _OPTIONAL = ("budget_floor", "cost_signal", "overshoot_limit_frac")
-_COST_SIGNALS = ("expected", "overshoot")
 
 
 def _read_floor(value) -> float | None:
