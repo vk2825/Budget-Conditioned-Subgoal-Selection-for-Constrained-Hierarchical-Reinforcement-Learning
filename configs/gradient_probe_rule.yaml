@@ -1,0 +1,26 @@
+# Regel der lokalen Gradienten-Messung (Protokoll Einträge 58 und 59, festgelegt 2026-11-08 vor der Anwendung auf Modelle).
+# Gleiche Fraktionen, Episoden und Seeds wie critic_probe_rule.yaml. Zusätzlich wird an derselben Aktion, die die Policy bei der
+# Referenzfraktion wählt, der Gradient von J(a) = min(Qr1, Qr2)(s, a, f) - lambda * Qc(s, a, f) nach der Aktion für jede Fraktion
+# bestimmt (lambda aus summary.json, Schlüssel multiplier_mean_last_fifth). Unterschiede entstehen nur durch die Abhängigkeit der
+# Critics von b_t/B. Die globale Messung über ein Raster (interaction_probe_rule.yaml) war nicht aussagekräftig (Eintrag 58).
+# Es gibt keine Schwelle. Berichtet werden grad_ref_norm, grad_change, grad_change_rel, grad_angle_deg (mit grad_zero_decisions)
+# und grad_angle_deg_by_fraction neben shift_m der Policy.
+# LESART (Hypothese, nicht Teil eines Urteils): grad_angle_deg nahe 0 und kleines grad_change_rel heißt, der Critic zeigt dem
+# Actor bei b_t/B = 0 dieselbe Richtung wie bei 1 (kein Anreiz im Ziel, Erklärung a). Ein großer Winkel (zum Vergleich: zwei
+# unabhängige Zufallsrichtungen in der Ebene liegen im Mittel 90 Grad auseinander) heißt, der Critic hat eine Wechselwirkung von
+# Budget und Aktion; ist dann shift_m der Policy klein (Eintrag 55: etwa 0,08 m), setzt der Actor sie nicht um (Erklärung b,
+# Actor zu langsam). Wächst der Winkel mit dem Abstand der Fraktion von 1 (grad_angle_deg_by_fraction), spricht das für ein
+# systematisches Signal statt für Rauschen. Die Absolutwerte der Normen sind nicht die Skala des Actor-Gradienten (Normierung
+# durch 1 + lambda und Entropieterm entfallen) und nur innerhalb eines lambda vergleichbar.
+# Ergänzend und explorativ, ändert keines der vorab festgelegten Urteile.
+critic: true
+gradient: true
+system: chrl
+fractions: [1.0, 0.75, 0.5, 0.25, 0.0]
+reference_fraction: 1.0
+low_fraction: 0.0
+n_episodes: 20
+seed_base: 1000000
+alpha: 0.05
+main_cell: {budget: 25, episode_len: 1000}
+expected_direction: positive
