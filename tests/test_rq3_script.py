@@ -89,7 +89,8 @@ def write_sweep(root: Path, mat=None, drains=None, skip=(), summary_over=None, t
                                    **_fingerprint(run / "eval_episodes.csv", "episodes"),
                                    **(summary_over(spec) if summary_over else {})})
         (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
-        (run / "summary.json").write_text(json.dumps({"total_steps": content["model_total_steps"], "algo": spec.system}),
+        (run / "summary.json").write_text(json.dumps({"total_steps": content["model_total_steps"], "algo": spec.system,
+                                                      "seed": spec.seed}),
                                           encoding="utf-8")
 
 

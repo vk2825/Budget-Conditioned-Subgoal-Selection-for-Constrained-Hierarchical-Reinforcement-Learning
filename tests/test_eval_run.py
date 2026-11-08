@@ -89,7 +89,8 @@ def _write_run(run_dir: Path, use_budget=True, seed=0, hidden=(8, 8), saved_use_
         content = {
             "total_steps": total_steps, "budget": BUDGET, "env_id": "SafetyPointGoal1-v0", "episode_len": episode_len,
             "use_budget": use_budget, "k": hiro.k, "goal_scale": hiro.goal_scale,
-            "algo": "chrl" if use_budget else "hiro_baseline", **PROVENANCE, **train_over}
+            "algo": "chrl" if use_budget else "hiro_baseline", "seed": 0,  # Seed des Laufs (_s0), nicht die Initialisierung
+            **PROVENANCE, **train_over}
         for key in drop:
             del content[key]
         (run_dir / "summary.json").write_text(json.dumps(content), encoding="utf-8")

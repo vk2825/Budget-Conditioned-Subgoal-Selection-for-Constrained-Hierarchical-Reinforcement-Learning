@@ -64,7 +64,8 @@ def _write_evaluation(runs_dir: Path, run_id: str):
                "episodes_sha256": hashlib.sha256(tables["episodes"]).hexdigest(),
                "decisions_sha256": hashlib.sha256(tables["decisions"]).hexdigest()}
     (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
-    (run / "summary.json").write_text(json.dumps({"total_steps": SWEEP_STEPS}), encoding="utf-8")
+    (run / "summary.json").write_text(json.dumps({"total_steps": SWEEP_STEPS, "algo": spec.system, "seed": spec.seed}),
+                                      encoding="utf-8")
 
 
 def _write_cell(runs_dir: Path, budget=25, episode_len=1000, skip=(), systems=("hiro_baseline", "chrl"), seeds=(0, 1, 2),

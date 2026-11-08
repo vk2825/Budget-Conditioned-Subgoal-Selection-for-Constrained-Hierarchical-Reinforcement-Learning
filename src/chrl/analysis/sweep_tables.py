@@ -207,8 +207,43 @@ def _same(value, wanted) -> bool:
     return value == wanted
 
 
+def _identity_problems(run_dir: Path, spec) -> list[str]:
+    """Gründe, warum der Lauf im Ordner nicht der Lauf der Matrixzeile ist: `seed` und `algo` der `summary.json` des
+    Trainings (scripts/train_hiro.py schreibt beide) müssen Seed und System der Zeile sein. Fängt kopierte oder umbenannte
+    Ordner ab, deren Bewertung zum Modell passt. Die Datei ist hier schon lesbar (`_stale_reasons` lief vorher)."""
+    path = run_dir / "summary.json"
+    try:
+        train = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return [f"summary.json des Trainings nicht lesbar: {type(error).__name__}: {error}"]
+    reasons = []
+    for key, wanted in (("seed", spec.seed), ("algo", spec.system)):
+        if not isinstance(train, dict) or key not in train:
+            reasons.append(f"summary.json des Trainings nennt {key} nicht")
+        elif type(train[key]) is not type(wanted) or train[key] != wanted:
+            reasons.append(f"{key} {train[key]!r} in summary.json des Trainings statt {wanted!r} (Ordner eines anderen Laufs?)")
+    return reasons
+
+
+def _duplicate_models(entries: list[tuple[int, dict]], rows: list[dict]) -> dict[int, str]:
+    """Zeile -> Grund für die `ok`-Läufe, deren `model_sha256` auch ein anderer `ok`-Lauf hat (dasselbe Modell unter zwei
+    run_ids, z. B. eine Kopie). Welcher der echte Lauf ist, lässt sich nicht entscheiden: alle Beteiligten werden `mismatch`."""
+    by_sha: dict[str, list[int]] = {}
+    for index, content in entries:
+        by_sha.setdefault(content["model_sha256"], []).append(index)
+    reasons = {}
+    for indices in by_sha.values():
+        if len(indices) > 1:
+            for index in indices:
+                others = ", ".join(rows[i]["run_id"] for i in indices if i != index)
+                reasons[index] = f"model.pt identisch mit {others} (dasselbe Modell in mehreren Laufordnern, Kopie?)"
+    return reasons
+
+
 def _mismatches(content: dict, spec, rule: dict) -> list[str]:
     reasons = []
+    if content["algo"] != spec.system:
+        reasons.append(f"algo {content['algo']} in eval_summary.json statt {spec.system}")
     if content["budget"] != spec.budget:
         reasons.append(f"budget {content['budget']} statt {spec.budget:g}")
     if content["episode_len"] != spec.episode_len:
@@ -251,18 +286,21 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
       bzw. hat eine andere Zeilenzahl oder einen anderen SHA-256 als in `eval_summary.json`,
     - `stale`: die Bewertung gehört nicht zum jetzigen Trainingsstand (`model.pt` oder `summary.json` fehlt, anderer
       SHA-256 von `model.pt`, `total_steps` der `summary.json` ungleich `model_total_steps`),
-    - `mismatch`: passt nicht zu Matrixzeile oder Regel (`n_episodes`, `seed_base`, `eval_version`, `steps` und `k`,
-      `goal_scale`, `env_id`, wenn die Regel sie nennt),
+    - `mismatch`: passt nicht zu Matrixzeile oder Regel (`algo` der Bewertung, `seed` und `algo` der `summary.json` des
+      Trainings gleich Seed und System der Zeile, `n_episodes`, `seed_base`, `eval_version`, `steps` und `k`, `goal_scale`,
+      `env_id`, wenn die Regel sie nennt),
     - `ok`: sonst (mit Block `constraint` der Regel zuvor noch `hiro_config.json`: `cost_signal` `overshoot` und
       `overshoot_limit_frac` gleich `limit_frac`, sonst `mismatch`, fehlende oder unbrauchbare Datei `corrupt`). Nennt die Regel `overshoot` in `metrics`, wird die Kennzahl für jeden sonst gültigen Lauf aus der
       (geprüften) `eval_episodes.csv` berechnet; ist das nicht möglich (z. B. Spalte `cost` fehlt), ist der Lauf `corrupt`.
+      Haben danach zwei oder mehr `ok`-Läufe denselben `model_sha256` (dasselbe Modell unter mehreren run_ids), werden
+      alle Beteiligten `mismatch` mit Verweis auf die anderen.
       Zuletzt müssen die `ok`-Läufe in `UNIFORM_KEYS` übereinstimmen; hat ein Schlüssel mehrere Werte, werden
       alle `ok`-Läufe `mismatch` (streng mit Absicht: welcher Lauf der falsche ist, lässt sich nicht entscheiden).
     """
     runs_dir = Path(runs_dir)
     columns = run_columns(rule)
     settings = constraint_settings(rule)  # None ohne Block: dann wird hiro_config.json nicht gelesen
-    rows, ok_contents = [], []
+    rows, ok_entries = [], []
     for spec in expand_matrix(matrix):
         run_dir = runs_dir / spec.run_id
         content, reason = _read_summary(run_dir / SUMMARY_FILE)
@@ -272,7 +310,7 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
         else:
             for name, check in (("corrupt", lambda: _table_problems(run_dir, content)),
                                 ("stale", lambda: _stale_reasons(run_dir, content)),
-                                ("mismatch", lambda: _mismatches(content, spec, rule))):
+                                ("mismatch", lambda: _mismatches(content, spec, rule) + _identity_problems(run_dir, spec))):
                 if reasons := check():
                     status, reason = name, "; ".join(reasons)
                     break
@@ -288,12 +326,17 @@ def load_sweep(runs_dir: Path, matrix: dict, rule: dict) -> pd.DataFrame:
             except (OSError, ValueError) as error:
                 status, reason = "corrupt", f"{OVERSHOOT} nicht berechenbar: {type(error).__name__}: {error}"
         if status == "ok":
-            ok_contents.append(content)
+            ok_entries.append((len(rows), content))
         metrics = {column: float(content[key]) if status == "ok" else math.nan for column, key in _METRIC_KEYS.items()}
         if OVERSHOOT in columns:
             metrics[OVERSHOOT] = extra.get(OVERSHOOT, math.nan)
         rows.append({"run_id": spec.run_id, "system": spec.system, "budget": spec.budget,
                      "episode_len": spec.episode_len, "seed": spec.seed, "status": status, "reason": reason, **metrics})
+    duplicates = _duplicate_models(ok_entries, rows)
+    for index, reason in duplicates.items():
+        rows[index].update(status="mismatch", reason=reason,
+                           **{column: math.nan for column in columns if column in _METRIC_KEYS or column == OVERSHOOT})
+    ok_contents = [content for index, content in ok_entries if index not in duplicates]
     df = pd.DataFrame(rows, columns=columns)
     if problems := _uniformity_problems(ok_contents):
         ok = df["status"] == "ok"

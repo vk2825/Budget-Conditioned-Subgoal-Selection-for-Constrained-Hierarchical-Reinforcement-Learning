@@ -65,7 +65,8 @@ def _write_run(root: Path, spec, extra: float, ret: float, hiro_config=HIRO_CONF
                        model_sha256=_sha(model), episodes_rows=N_EPISODES, episodes_sha256=_sha(episodes_bytes),
                        decisions_sha256=_sha(decisions_text.encode("utf-8")))
     (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
-    (run / "summary.json").write_text(json.dumps({"total_steps": content["model_total_steps"]}),
+    (run / "summary.json").write_text(json.dumps({"total_steps": content["model_total_steps"], "algo": spec.system,
+                                                  "seed": spec.seed}),
                                       encoding="utf-8")
 
 

@@ -66,7 +66,7 @@ def _write_run(root: Path, spec, train=None, **over):
         hashes[f"{prefix}_sha256"] = _sha(text.encode("utf-8"))  # Zeilenzahlen 2 und 3 stehen fest in _summary
     content = _summary(spec.system, spec.budget, spec.episode_len, **{**hashes, **over})
     (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
-    train_summary = {"total_steps": content["model_total_steps"], "algo": spec.system, **(train or {})}
+    train_summary = {"total_steps": content["model_total_steps"], "algo": spec.system, "seed": spec.seed, **(train or {})}
     (run / "summary.json").write_text(json.dumps(train_summary), encoding="utf-8")
 
 
@@ -333,6 +333,52 @@ def test_a_run_whose_training_steps_differ_from_the_evaluation_is_stale(tmp_path
     row = _row(df, spec)
     assert row["status"] == "stale" and "total_steps" in row["reason"] and "999" in row["reason"]
     assert (df["status"] == "ok").sum() == N_RUNS - 1
+
+
+@pytest.mark.parametrize("train, word", [({"seed": 6}, "seed"), ({"seed": "7"}, "seed"), ({"algo": "chrl"}, "algo"),
+                                         ({"seed": None}, "seed")])
+def test_a_training_summary_of_another_seed_or_system_is_a_mismatch(tmp_path, train, word):
+    # z. B. Ordner s7 mit der Kopie eines anderen Laufs: die Bewertung passt zum Modell, aber nicht zur Matrixzeile
+    spec = next(s for s in expand_matrix(MATRIX) if s.system == "hiro_baseline" and s.seed == 7)
+    _write_all(tmp_path, train=lambda s: train if s == spec else {})
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    row = _row(df, spec)
+    assert row["status"] == "mismatch" and word in row["reason"] and math.isnan(row["ret"])
+    assert (df["status"] == "ok").sum() == N_RUNS - 1
+
+
+@pytest.mark.parametrize("key", ["seed", "algo"])
+def test_a_training_summary_without_seed_or_algo_is_a_mismatch(tmp_path, key):
+    spec = expand_matrix(MATRIX)[5]
+    _write_all(tmp_path)
+    path = tmp_path / spec.run_id / "summary.json"
+    content = json.loads(path.read_text(encoding="utf-8"))
+    del content[key]
+    path.write_text(json.dumps(content), encoding="utf-8")
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "mismatch" and key in row["reason"]
+
+
+def test_an_evaluation_of_another_system_is_a_mismatch(tmp_path):
+    spec = next(s for s in expand_matrix(MATRIX) if s.system == "chrl")
+    _write_all(tmp_path, lambda s: {"algo": "hiro_baseline"} if s == spec else {})
+    row = _row(load_sweep(tmp_path, MATRIX, RULE), spec)
+    assert row["status"] == "mismatch" and "algo" in row["reason"]
+
+
+def test_the_same_model_in_two_runs_is_a_mismatch_for_both_and_the_others_stay_ok(tmp_path):
+    _write_all(tmp_path)
+    specs = [s for s in expand_matrix(MATRIX) if s.system == "chrl" and s.budget == 25.0 and s.episode_len == 1000]
+    original, copy = specs[6], specs[7]
+    # Kopie von Modell und Bewertung des Seeds 6 in den Ordner von Seed 7, summary.json passt zu Seed 7
+    for name in ("model.pt", "eval_episodes.csv", "eval_decisions.csv", "eval_summary.json"):
+        (tmp_path / copy.run_id / name).write_bytes((tmp_path / original.run_id / name).read_bytes())
+    df = load_sweep(tmp_path, MATRIX, RULE)
+    for spec, other in ((original, copy), (copy, original)):
+        row = _row(df, spec)
+        assert row["status"] == "mismatch" and "model.pt" in row["reason"] and other.run_id in row["reason"]
+        assert math.isnan(row["ret"])
+    assert (df["status"] == "ok").sum() == N_RUNS - 2  # kein Grund, die ganze Matrix zu verwerfen
 
 
 @pytest.mark.parametrize("prefix", ["episodes", "decisions"])
