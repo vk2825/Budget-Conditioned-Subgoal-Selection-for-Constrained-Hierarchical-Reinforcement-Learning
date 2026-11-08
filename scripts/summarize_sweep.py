@@ -5,8 +5,10 @@ Liest `eval_summary.json` aller Läufe der Matrix aus `--runs-dir` und schreibt 
 `sweep_paired.csv` (je Zelle Differenz CHRL minus Baseline mit beiden Intervallen, Effektgröße und Effekturteil nach
 `effect_interval` der Regel) und `sweep_scaling.csv` (RQ2-Skalierungstest: je Paar der Regel `scaling_pairs` die Differenz
 der Differenzen zwischen zwei Zellen, seed-gepaart, für alle Kennzahlen; die Spalte `primary` markiert die primäre
-Kennzahl). Beide Tabellen enden mit `role` (`primär`, `Begleiter` oder `beschreibend`) und `reading` (Deutung des Effekts
-in Worten, unter Beachtung der Richtung `better` je Kennzahl). Nicht vorhandene Werte (NaN) stehen als leeres CSV-Feld.
+Kennzahl). Beide Tabellen tragen `role` (`primär`, `Begleiter` oder `beschreibend`) und `reading` (Deutung des Effekts
+in Worten, unter Beachtung der Richtung `better` je Kennzahl) und enden mit `n_expected_pairs` (Paare laut Matrix) und
+`complete` (alle diese Paare gültig; `incomplete` misst dagegen nur gegen `min_seeds`). Nicht vorhandene Werte (NaN) stehen als
+leeres CSV-Feld.
 
 Mit der Regel des Folgeexperiments (configs/overshoot_analysis.yaml, Matrix configs/sweep_overshoot.yaml) kommt die Kennzahl
 `overshoot` (mittlere Überschreitung des Budgets je Episode, aus `eval_episodes.csv`) in die Tabellen. Der Block `constraint`
@@ -42,8 +44,8 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from chrl.analysis.sweep_tables import (BETTER_DIRECTIONS, COMPARABLE, CONSTRAINT_MET, cell_table, constraint_settings,
-                                        label_paired, label_scaling, load_sweep, paired_difference, scaling_difference,
+from chrl.analysis.sweep_tables import (BETTER_DIRECTIONS, COMPARABLE, CONSTRAINT_MET, add_completeness, cell_table,
+                                        constraint_settings, label_paired, label_scaling, load_sweep, paired_difference, scaling_difference,
                                         scaling_is_primary)
 
 REPO = Path(__file__).resolve().parents[1]
@@ -225,6 +227,8 @@ def summarize(args: argparse.Namespace) -> int:
     scaling = pd.concat([scaling_difference(runs, metric, rule) for metric in rule["metrics"]], ignore_index=True)
     scaling["primary"] = (scaling["metric"] == rule["primary_metric"]) & scaling_is_primary(rule)
     paired, scaling = label_paired(paired, rule, cells), label_scaling(scaling, rule, cells)  # Spalten role und reading am Ende
+    # danach n_expected_pairs (Paare laut Matrix) und complete (alle da) als letzte Spalten
+    paired, scaling = add_completeness(paired, runs), add_completeness(scaling, runs)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     runs.to_csv(args.out_dir / "sweep_runs.csv", index=False)
     cells.to_csv(args.out_dir / "sweep_cells.csv", index=False)

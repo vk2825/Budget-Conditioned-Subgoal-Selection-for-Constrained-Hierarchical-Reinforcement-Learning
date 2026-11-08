@@ -419,7 +419,7 @@ def test_the_script_writes_the_overshoot_columns_and_prints_the_condition(tmp_pa
     cells = pd.read_csv(out / "sweep_cells.csv")
     assert list(cells.columns) == CELL_COLUMNS + ["constraint_met"]
     paired = pd.read_csv(out / "sweep_paired.csv")
-    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading", "comparable"]
+    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading", "comparable", "n_expected_pairs", "complete"]
     assert paired[(paired["metric"] == "ret") & (paired["budget"] == 25.0)]["reading"].iloc[0] == "nicht vergleichbar"
     scaling = pd.read_csv(out / "sweep_scaling.csv")
     assert scaling[scaling["metric"] == "ret"]["reading"].iloc[0] == "nicht vergleichbar"

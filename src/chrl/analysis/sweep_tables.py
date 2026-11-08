@@ -74,6 +74,8 @@ OVERSHOOT = "overshoot"  # zusätzliche Kennzahl aus eval_episodes.csv, nur wenn
 CONSTRAINT_MET = "constraint_met"  # Spalte von cell_table, nur mit Block `constraint` in der Regel
 NOT_COMPARABLE = "nicht vergleichbar"  # Deutung der primären Kennzahl, wenn ein beteiligtes System die Bedingung verfehlt
 COMPARABLE = "comparable"  # Spalte von paired/scaling, nur mit Block `constraint`: False = Bedingung verfehlt (Tor)
+# Letzte Spalten von sweep_paired.csv und sweep_scaling.csv (`add_completeness`): Paare laut Matrix und ob alle gültig sind
+N_EXPECTED_PAIRS, COMPLETE = "n_expected_pairs", "complete"
 
 
 def run_columns(rule: dict) -> list[str]:
@@ -490,6 +492,33 @@ def scaling_difference(df: pd.DataFrame, metric: str, rule: dict) -> pd.DataFram
                      "mean_diff_b": _mean_or_nan(diff_b), "mean_dod": _mean_or_nan(dod),
                      **_difference_statistics(dod, rule)})
     return pd.DataFrame(rows, columns=SCALING_COLUMNS)
+
+
+def _matrix_seeds(df: pd.DataFrame, system: str, budget: float, episode_len: int) -> set:
+    """Seeds der Matrix (jeder Status) für ein System in einer Zelle; `df` ist die Tabelle von `load_sweep`."""
+    in_cell = df[(df["system"] == system) & (df["budget"] == float(budget)) & (df["episode_len"] == int(episode_len))]
+    return set(in_cell["seed"])
+
+
+def add_completeness(table: pd.DataFrame, df: pd.DataFrame) -> pd.DataFrame:
+    """Kopie von `table` (von `paired_difference` oder `scaling_difference`, auch schon beschriftet) mit zwei Spalten am Ende.
+
+    `n_expected_pairs` zählt die Paare, die die Matrix vorsieht: Seeds, die in beiden Systemen der Zelle (bei der Skalierung in
+    allen vier Läufen der Zellen a und b) als Lauf der Matrix vorkommen, gleich welcher Status. `df` ist die Tabelle von
+    `load_sweep`, die je Lauf der Matrix eine Zeile hat. `complete` ist `n_pairs == n_expected_pairs` (und nie bei 0 erwarteten
+    Paaren). Anders als `incomplete` (weniger Paare als `min_seeds` der Regel) heißt `complete` False schon dann, wenn nur ein
+    Seed fehlt; die Zahlen und das Urteil der Zeile ändern sich dadurch nicht.
+    """
+    expected = []
+    for _, row in table.iterrows():
+        if "pair" in table.columns:
+            cells = [(row["budget_a"], row["episode_len_a"]), (row["budget_b"], row["episode_len_b"])]
+        else:
+            cells = [(row["budget"], row["episode_len"])]
+        seeds = [_matrix_seeds(df, system, budget, episode_len) for budget, episode_len in cells for system in (BASELINE, CHRL)]
+        expected.append(len(set.intersection(*seeds)))
+    complete = [n > 0 and int(n_pairs) == n for n, n_pairs in zip(expected, table["n_pairs"])]
+    return table.assign(**{N_EXPECTED_PAIRS: expected, COMPLETE: complete})
 
 
 def reading(kind: str, mean_value: float, effect: bool, incomplete: bool, n_pairs: int, better: str, min_seeds: int) -> str:

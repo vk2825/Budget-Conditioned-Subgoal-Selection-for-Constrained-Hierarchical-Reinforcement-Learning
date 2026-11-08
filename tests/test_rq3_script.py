@@ -301,6 +301,21 @@ def test_a_main_cell_without_valid_runs_has_the_verdict_unvollstaendig(tmp_path)
     assert "Urteil (t-Intervall): unvollständig" in process.stdout
 
 
+def test_each_comparison_names_the_expected_pairs_of_the_matrix_and_whether_all_are_there(ok_run, tmp_path):
+    _, out = ok_run
+    result = json.loads((out / "rq3_comparison.json").read_text(encoding="utf-8"))
+    for metric in result["comparison"].values():
+        for cells in metric.values():
+            cell = cells[CELL]
+            assert list(cell)[-2:] == ["n_expected_pairs", "complete"]  # angehängt, die übrigen Schlüssel unverändert
+            assert cell["n_expected_pairs"] == len(SEEDS) and cell["complete"] is True
+    assert result["primary"]["result"]["complete"] is True
+    write_sweep(tmp_path / "runs", skip=(f"chrl_{CELL}_s3",))
+    run_script(tmp_path, tmp_path / "runs", tmp_path / "out", "--allow-incomplete")
+    partial = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))["primary"]["result"]
+    assert (partial["n_pairs"], partial["n_expected_pairs"], partial["complete"]) == (len(SEEDS) - 1, len(SEEDS), False)
+
+
 def test_allow_incomplete_turns_exit_one_into_zero_but_keeps_the_listing(tmp_path):
     write_sweep(tmp_path / "runs", skip=(f"chrl_{CELL}_s3",))
     process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out", "--allow-incomplete")

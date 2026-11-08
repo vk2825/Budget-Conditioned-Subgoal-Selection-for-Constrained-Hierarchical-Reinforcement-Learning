@@ -7,7 +7,8 @@ Status und Grund aufgelistet und macht das Ergebnis unvollständig. Geschrieben 
 - `rq3_bins.csv`: je System und Zelle die Behältertabelle von `bin_by_budget` (Mittel und Bootstrap-Intervall je Behälter),
 - `rq3_trends.csv`: je Lauf, Metrik und Bereich der Trend von `within_run_trend` mit Datenbasis und, bei NaN, dem Grund,
 - `rq3_comparison.json`: je Metrik, Bereich und Zelle die seed-gepaarte Differenz CHRL minus Baseline (`compare_systems`,
-  Bootstrap- und t-Intervall), dazu das primäre Urteil (`primary.verdict`: "unvollständig", "kein Effekt", "Effekt in
+  Bootstrap- und t-Intervall; am Ende jedes Eintrags `n_expected_pairs`, die Paare laut Matrix, und `complete`, ob alle
+  davon in den Vergleich eingehen), dazu das primäre Urteil (`primary.verdict`: "unvollständig", "kein Effekt", "Effekt in
   erwarteter Richtung" oder "Effekt entgegen der Erwartung", nach dem Intervall `effect_interval` der Regel), die
   Warnungen, die unvollständigen Läufe und die angewandte Regel,
 - `rq3_density.csv`: die 2D-Verteilung der Subziele (Langformat, 20 Felder je Achse),
@@ -39,7 +40,7 @@ from chrl.analysis.curves import SYSTEMS  # noqa: E402
 from chrl.analysis.rq3 import (INCOMPLETE, bin_by_budget, compare_systems, goal_density, trend_support,  # noqa: E402
                                within_run_trend)
 from chrl.analysis.rq3_plots import plot_clearance, plot_density  # noqa: E402
-from chrl.analysis.sweep_tables import SUMMARY_FILE, load_sweep  # noqa: E402
+from chrl.analysis.sweep_tables import BASELINE, CHRL, SUMMARY_FILE, load_sweep  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 DECISIONS_FILE = "eval_decisions.csv"
@@ -120,6 +121,19 @@ def _goal_scale(runs_dir: Path, runs: pd.DataFrame, cell: str) -> float:
         detail = "; ".join(f"{scale:g}: {', '.join(ids)}" for scale, ids in sorted(scales.items()))
         raise ValueError(f"Zelle {cell}: die Läufe haben verschiedene goal_scale ({detail})")
     return next(iter(scales))
+
+
+def _add_expected_pairs(comparison: dict, runs: pd.DataFrame) -> None:
+    """Hängt an jeden Eintrag von `compare_systems` `n_expected_pairs` (Seeds der Matrix, die in der Zelle für beide Systeme
+    vorgesehen sind, gleich welcher Status) und `complete` (`n_pairs` gleich dieser Zahl) an. `incomplete` misst nur gegen
+    `min_seeds`; `complete` False heißt, dass gegenüber der Matrix Paare fehlen (ungültige Läufe oder Läufe ohne Trend)."""
+    seeds = {(system, cell): set(group["seed"]) for (system, cell), group in runs.groupby(["system", "cell"], sort=False)}
+    for ranges in comparison.values():
+        for cells in ranges.values():
+            for cell, entry in cells.items():
+                expected = len(seeds.get((BASELINE, cell), set()) & seeds.get((CHRL, cell), set()))
+                entry["n_expected_pairs"] = expected
+                entry["complete"] = bool(expected > 0 and entry["n_pairs"] == expected)
 
 
 def _trend_rows(run: pd.Series, cell: str, table: pd.DataFrame, rule: dict) -> list[dict]:
@@ -229,6 +243,7 @@ def analyze(args: argparse.Namespace) -> int:
         for range_name in rule["trend_ranges"]:
             part = trends[(trends["metric"] == metric) & (trends["range"] == range_name)]
             comparison[metric][range_name] = compare_systems(part[["system", "seed", "cell", "trend"]], rule)
+    _add_expected_pairs(comparison, runs)
 
     main_cell = cell_label(main["budget"], main["episode_len"])
     primary_trends = trends[(trends["metric"] == rule["primary_metric"]) & (trends["range"] == rule["primary_range"])]

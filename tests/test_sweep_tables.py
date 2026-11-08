@@ -14,8 +14,8 @@ import yaml
 from scipy.stats import t as student_t
 
 from chrl.analysis.metrics import bootstrap_ci
-from chrl.analysis.sweep_tables import (PAIRED_COLUMNS, SCALING_COLUMNS, cell_table, effect_sizes, label_paired,
-                                        label_scaling, load_sweep, paired_difference, paired_role, reading,
+from chrl.analysis.sweep_tables import (PAIRED_COLUMNS, SCALING_COLUMNS, add_completeness, cell_table, effect_sizes,
+                                        label_paired, label_scaling, load_sweep, paired_difference, paired_role, reading,
                                         scaling_difference, scaling_role)
 from chrl.launch.matrix import expand_matrix
 
@@ -962,7 +962,7 @@ def test_the_script_writes_the_scaling_table_with_the_registered_columns_and_the
     process, out = _run(tmp_path, runs)
     assert process.returncode == 0, process.stdout + process.stderr
     scaling = pd.read_csv(out / "sweep_scaling.csv")
-    assert list(scaling.columns) == SCALING_COLUMNS + ["primary", "role", "reading"]
+    assert list(scaling.columns) == SCALING_COLUMNS + ["primary", "role", "reading", "n_expected_pairs", "complete"]
     assert len(scaling) == 2 * 3 and scaling["pair"].tolist().count("budget_10_vs_50") == 3
     assert scaling["primary"].tolist() == [m == "ret" for m in scaling["metric"]] and scaling["primary"].sum() == 2
     budget = scaling[(scaling["pair"] == "budget_10_vs_50") & (scaling["metric"] == "ret")].iloc[0]
@@ -1149,6 +1149,63 @@ def test_roles_of_the_committed_rule_in_the_rq1_cell_and_elsewhere():
     assert scaling_role("irgendwas", COMMITTED_RULE) == "beschreibend"
 
 
+# ---------- Vollständigkeit gegen die Matrix (n_expected_pairs, complete) ----------
+
+def test_add_completeness_counts_the_seeds_of_the_matrix_and_appends_two_columns():
+    # B25: 10 Seeds in der Matrix, CHRL-Seeds 7 bis 9 nicht gültig; B10: alle 10 Paare gültig
+    statuses = ["ok"] * 7 + ["missing"] * 3
+    rows = (_cell_rows([5.0] * 10, [6.0] * 10, statuses_chrl=statuses)
+            + _cell_rows([5.0] * 10, [6.0] * 10, cell=(10.0, 1000)))
+    df = _frame(rows)
+    rule = _label_rule()
+    paired = label_paired(pd.concat([paired_difference(df, m, rule) for m in rule["metrics"]], ignore_index=True), rule)
+    done = add_completeness(paired, df)
+    assert list(done.columns) == list(paired.columns) + ["n_expected_pairs", "complete"]
+    assert done[list(paired.columns)].equals(paired)  # bestehende Spalten und Werte unverändert
+    b25 = done[done["budget"] == 25.0]
+    assert (b25["n_pairs"] == 7).all() and (b25["n_expected_pairs"] == 10).all() and not b25["complete"].any()
+    assert not b25["incomplete"].any()  # 7 >= min_seeds: nach der Regel vollständig genug, aber nicht alle Seeds
+    b10 = done[done["budget"] == 10.0]
+    assert (b10["n_expected_pairs"] == 10).all() and b10["complete"].all()
+
+
+def test_add_completeness_for_scaling_needs_the_seeds_of_all_four_runs():
+    statuses = ["ok"] * 9 + ["stale"]
+    rows = (_cell_rows([5.0] * 10, [6.0] * 10, cell=(10.0, 1000))
+            + _cell_rows([5.0] * 10, [7.0] * 10, statuses_base=statuses, cell=(50.0, 1000)))
+    df = _frame(rows)
+    rule = _label_rule(scaling_pairs=[{"name": "budget_10_vs_50", "a": {"budget": 10, "episode_len": 1000},
+                                       "b": {"budget": 50, "episode_len": 1000}}])
+    scaling = scaling_difference(df, "ret", rule)
+    done = add_completeness(scaling, df)
+    assert list(done.columns) == SCALING_COLUMNS + ["n_expected_pairs", "complete"]
+    row = done.iloc[0]
+    assert (row["n_pairs"], row["n_expected_pairs"], bool(row["complete"])) == (9, 10, False)
+
+
+def test_add_completeness_without_runs_of_a_cell_in_the_matrix_is_not_complete():
+    df = _frame(_cell_rows([5.0] * 5, [6.0] * 5))
+    rule = _label_rule(scaling_pairs=[{"name": "x", "a": {"budget": 25, "episode_len": 1000},
+                                       "b": {"budget": 50, "episode_len": 1000}}])
+    row = add_completeness(scaling_difference(df, "ret", rule), df).iloc[0]
+    assert (row["n_pairs"], row["n_expected_pairs"], bool(row["complete"])) == (0, 0, False)
+
+
+def test_the_script_marks_cells_with_fewer_than_all_seeds_as_not_complete(tmp_path):
+    runs = tmp_path / "runs"
+    skip = {f"chrl_B25_T1000_s{seed}" for seed in (7, 8, 9)}
+    _write_all(runs, _chrl_gain, skip=skip)
+    process, out = _run(tmp_path, runs)
+    assert process.returncode == 1  # unverändert: fehlende Läufe
+    paired = pd.read_csv(out / "sweep_paired.csv")
+    b25 = paired[(paired["budget"] == 25.0) & (paired["episode_len"] == 1000)]
+    assert (b25["n_pairs"] == 7).all() and (b25["n_expected_pairs"] == 10).all() and not b25["complete"].any()
+    assert paired[paired["budget"] == 10.0]["complete"].all()
+    scaling = pd.read_csv(out / "sweep_scaling.csv")
+    length = scaling[scaling["pair"] == "length_500_vs_2000"]
+    assert (length["n_expected_pairs"] == 10).all() and length["complete"].all()  # B25/T1000 ist nicht Teil dieses Paars
+
+
 def _label_rule(**over):
     return {**RULE, "better": {"ret": "higher", "cost": "lower", "satisfaction_rate": "higher"}, **over}
 
@@ -1214,8 +1271,8 @@ def test_the_script_writes_role_and_reading_columns_at_the_end_of_both_tables(tm
     assert process.returncode == 0, process.stdout + process.stderr
     paired = pd.read_csv(out / "sweep_paired.csv")
     scaling = pd.read_csv(out / "sweep_scaling.csv")
-    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading"]
-    assert list(scaling.columns) == SCALING_COLUMNS + ["primary", "role", "reading"]
+    assert list(paired.columns) == PAIRED_COLUMNS + ["role", "reading", "n_expected_pairs", "complete"]
+    assert list(scaling.columns) == SCALING_COLUMNS + ["primary", "role", "reading", "n_expected_pairs", "complete"]
     rq1 = paired[(paired["budget"] == 25.0) & (paired["episode_len"] == 1000)].set_index("metric")
     assert rq1.loc["ret", "role"] == "primär" and rq1.loc["ret", "reading"] == "CHRL schlechter als Baseline"
     assert rq1.loc["cost", "role"] == "Begleiter" and rq1.loc["cost", "reading"] == "CHRL besser als Baseline"
@@ -1327,11 +1384,12 @@ def test_old_rule_outputs_unchanged(tmp_path):
         "n_expected", "incomplete"]
     assert list(pd.read_csv(out / "sweep_paired.csv").columns) == [
         "budget", "episode_len", "metric", "mean_paired_baseline", "mean_paired_chrl", "mean_diff", "ci_low", "ci_high",
-        "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete", "effect", "direction", "role", "reading"]
+        "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete", "effect", "direction", "role", "reading",
+        "n_expected_pairs", "complete"]
     assert list(pd.read_csv(out / "sweep_scaling.csv").columns) == [
         "pair", "metric", "budget_a", "episode_len_a", "budget_b", "episode_len_b", "mean_diff_a", "mean_diff_b",
         "mean_dod", "ci_low", "ci_high", "ci_t_low", "ci_t_high", "d_z", "hedges_g", "n_pairs", "incomplete", "effect",
-        "direction", "primary", "role", "reading"]
+        "direction", "primary", "role", "reading", "n_expected_pairs", "complete"]
     assert set(pd.read_csv(out / "sweep_cells.csv")["metric"]) == {"ret", "cost", "satisfaction_rate"}
     assert "nicht vergleichbar" not in process.stdout and "Bedingung" not in process.stdout
     assert "constraint" not in COMMITTED_RULE
