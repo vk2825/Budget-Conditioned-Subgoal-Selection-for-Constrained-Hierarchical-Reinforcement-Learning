@@ -15,6 +15,11 @@ Optional (`implied_lambda`) wird außerdem die Aktion bestimmt, die die Critics 
 von `J(a) = min(Qr1, Qr2)(s, a) - lambda * Qc(s, a)` über ein Raster im High-Level-Aktionsraum. `J` ist das Actor-Ziel von
 `SACAgent._actor_loss` bis auf den Entropieterm und die Normierung `1 / (1 + lambda)`, die das Maximum nicht ändern. Der
 Vergleich mit dem, was die Policy tut, trennt "das Ziel liefert keinen Anreiz" von "der Actor setzt den Anreiz nicht um".
+
+Optional (`gradient_lambda`) wird schließlich der lokale Gradient von `J` nach den beiden Aktionskomponenten bestimmt, und zwar
+an einer einzigen Aktion für alle Fraktionen: der Aktion, die die Policy bei der Referenzfraktion wählt. So entstehen Unterschiede
+zwischen den Fraktionen nur durch die Abhängigkeit der Critics von `b_t/B`. Anders als das Raster bleibt diese Messung dort, wo
+die Critics Daten gesehen haben.
 """
 import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
 
@@ -39,6 +44,7 @@ _ACTUAL_COLUMNS = ["episode", "decision", "b_frac", "goal_dx", "goal_dy", "clear
 _COUNTERFACTUAL_COLUMNS = ["episode", "decision", "fraction", "goal_dx", "goal_dy", "clear_goal"]
 _CRITIC_COLUMN = "qc"
 _IMPLIED_COLUMNS = ["implied_dx", "implied_dy", "implied_clear"]
+_GRADIENT_COLUMNS = ["gx", "gy"]
 _INDEX = ["episode", "decision"]
 
 
@@ -61,6 +67,35 @@ def check_implied(implied_lambda, implied_grid) -> tuple[float, int]:
     if isinstance(implied_grid, bool) or not isinstance(implied_grid, (int, np.integer)) or implied_grid < 2:
         raise ValueError(f"implied_grid muss eine ganze Zahl >= 2 sein, ist {implied_grid!r}")
     return float(implied_lambda), int(implied_grid)
+
+
+def check_gradient_lambda(gradient_lambda) -> float:
+    """`gradient_lambda` (endliche Zahl >= 0, kein Wahrheitswert) prüfen, sonst `ValueError`."""
+    if (isinstance(gradient_lambda, bool) or not isinstance(gradient_lambda, (int, float, np.integer, np.floating))
+            or not math.isfinite(gradient_lambda) or gradient_lambda < 0):
+        raise ValueError(f"gradient_lambda muss eine endliche Zahl >= 0 sein, ist {gradient_lambda!r}")
+    return float(gradient_lambda)
+
+
+def _action_gradient(high, high_obs: np.ndarray, action: np.ndarray, gradient_lambda: float) -> np.ndarray:
+    """Gradient von `min(Qr1, Qr2)(s, a) - lambda * Qc(s, a)` nach der Aktion `a` an der Stelle `action` für die Beobachtung `high_obs`.
+
+    Nur die Aktion ist ein Blatt mit `requires_grad`; `torch.autograd.grad(..., inputs=aktion)` lässt die Parameter der Critics
+    unberührt (kein `backward`, keine gesammelten `.grad`). Das Minimum über die Reward-Critics ist wie im Actor elementweise.
+    """
+    obs = torch.as_tensor(high_obs, dtype=torch.float32).unsqueeze(0)
+    act = torch.as_tensor(action, dtype=torch.float32).unsqueeze(0).clone().requires_grad_(True)
+    with torch.enable_grad():
+        q_reward = torch.min(*(critic(obs, act) for critic in high.reward_critics))
+        objective = q_reward - gradient_lambda * high.cost_critic(obs, act)
+        if objective.requires_grad:
+            (grad,) = torch.autograd.grad(objective.sum(), act, allow_unused=True)  # None: das Ziel hängt nicht von a ab
+        else:
+            grad = None  # kein Rechengraph (Critics ohne Parameter und ohne a): der Gradient ist 0
+    values = np.zeros(2) if grad is None else grad[0].detach().numpy().astype(float)
+    if not np.isfinite(values).all():
+        raise ValueError(f"Der Gradient des Ziels der Critics ist nicht endlich: {values.tolist()}")
+    return values
 
 
 def _action_grid(n: int) -> torch.Tensor:
@@ -94,6 +129,8 @@ def probe_budget_input(
     with_critic: bool = False,
     implied_lambda: float | None = None,
     implied_grid: int = 21,
+    gradient_lambda: float | None = None,
+    reference_fraction: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Gleiche Trajektorien wie `evaluate_policy`, dazu je Entscheidung das Subziel bei jeder Eingabe `f * budget`.
 
@@ -114,6 +151,13 @@ def probe_budget_input(
     Fraktion, unter `torch.no_grad()`, bei Gleichstand der erste Rasterpunkt); das Subziel entsteht wie bei der Policy über
     `scale_goal`. Die Beobachtung kommt aus `high_obs`, die Untergrenze `budget_floor` greift also auch hier. Ohne
     `implied_lambda` sind beide Tabellen unverändert.
+
+    Mit `gradient_lambda` hat die Tabelle der Gegenfaktischen zusätzlich die Spalten `gx`, `gy`: der Gradient von
+    `J(a) = min(Qr1, Qr2)(s, a) - gradient_lambda * Qc(s, a)` nach den beiden Aktionskomponenten bei der High-Level-Beobachtung
+    der Fraktion, ausgewertet an derselben Aktion für alle Fraktionen: der deterministischen Aktion der Policy bei
+    `reference_fraction` (verlangt, steht in `fractions`). Unterschiede zwischen den Fraktionen kommen so nur von der Abhängigkeit
+    der Critics von `b_t/B`. Je Entscheidung und Fraktion ein Rückwärtslauf unter `torch.autograd.grad` nur nach der Aktion; die
+    Parameter bleiben unberührt, es entstehen keine Umgebungsschritte. Ohne `gradient_lambda` sind beide Tabellen unverändert.
     """
     validate_horizon(episode_len, k)
     if n_episodes < 1:
@@ -129,6 +173,13 @@ def probe_budget_input(
             raise ValueError("implied_lambda verlangt einen Kosten-Critic im High-Level")
         grid_actions = _action_grid(implied_grid)
         goal_scale = agent.hiro_cfg.goal_scale
+    gradient = gradient_lambda is not None
+    if gradient:
+        gradient_lambda = check_gradient_lambda(gradient_lambda)
+        if cost_critic is None:
+            raise ValueError("gradient_lambda verlangt einen Kosten-Critic im High-Level")
+        if reference_fraction is None or not any(math.isclose(float(reference_fraction), f) for f in fractions):
+            raise ValueError(f"gradient_lambda verlangt eine reference_fraction aus fractions {fractions}, ist {reference_fraction!r}")
     low = DeterministicPolicy(agent.low)
     rng = np.random.default_rng(0)  # nur für `run_segment`, Aktionen sind hier nie zufällig
     actual, counterfactual = [], []
@@ -148,6 +199,9 @@ def probe_budget_input(
                 "episode": episode, "decision": decision, "b_frac": float(remaining) / budget,
                 "goal_dx": float(goal[0]), "goal_dy": float(goal[1]), "clear_goal": hazard_clearance(goal_world, centers, radius),
             })
+            if gradient:  # eine Aktion für alle Fraktionen: die der Policy bei der Referenzfraktion
+                reference_action, _ = agent.propose_goal(agent.high_obs(obs, float(reference_fraction) * budget, budget),
+                                                         deterministic=True)
             for fraction in fractions:
                 alt_obs = agent.high_obs(obs, fraction * budget, budget)
                 _, alt = agent.propose_goal(alt_obs, deterministic=True)
@@ -166,6 +220,8 @@ def probe_budget_input(
                         "implied_dx": float(implied_goal[0]), "implied_dy": float(implied_goal[1]),
                         "implied_clear": hazard_clearance(subgoal_world(pos, pose[2], implied_goal), centers, radius),
                     })
+                if gradient:
+                    row.update(zip(_GRADIENT_COLUMNS, _action_gradient(agent.high, alt_obs, reference_action, gradient_lambda)))
                 counterfactual.append(row)
             seg = run_segment(env, low, obs, pose, goal, k, rng)
             ep_cost += seg.cost_sum
@@ -177,7 +233,8 @@ def probe_budget_input(
             if seg.terminated:
                 break
             obs, pose, remaining = seg.obs[seg.valid_len], tuple(float(x) for x in seg.poses[seg.valid_len]), seg.budget_after
-    columns = [*_COUNTERFACTUAL_COLUMNS, *([_CRITIC_COLUMN] if with_critic else []), *(_IMPLIED_COLUMNS if implied else [])]
+    columns = [*_COUNTERFACTUAL_COLUMNS, *([_CRITIC_COLUMN] if with_critic else []), *(_IMPLIED_COLUMNS if implied else []),
+               *(_GRADIENT_COLUMNS if gradient else [])]
     return pd.DataFrame(actual, columns=_ACTUAL_COLUMNS), pd.DataFrame(counterfactual, columns=columns)
 
 
@@ -211,6 +268,10 @@ def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict)
     `||policy_goal(f) - implied_goal(f)||`) und `responsiveness` (`shift_m / implied_shift_m`). Ist `implied_shift_m` genau 0,
     ist `responsiveness` bewusst `NaN` (0 / 0 sagt nichts, weder 0 noch ein Fehler). Fehlt eine der drei Spalten oder ist ein Wert
     nicht endlich, ist das ein `ValueError`.
+
+    Hat die Tabelle die Spalten `gx`, `gy` (Aufruf mit `gradient_lambda`), kommen `grad_ref_norm`, `grad_change`,
+    `grad_change_rel`, `grad_angle_deg`, `grad_zero_decisions` und `grad_angle_deg_by_fraction` hinzu (siehe
+    `_gradient_summary`). Ohne die Spalten bleibt das Ergebnis genau wie bisher.
     """
     fractions = _check_fractions(rule["fractions"])
     reference, low_fraction = float(rule["reference_fraction"]), float(rule["low_fraction"])
@@ -239,7 +300,55 @@ def summarize_probe(counterfactual: pd.DataFrame, goal_scale: float, rule: dict)
         result.update(_critic_shift(ref, low))
     if any(column in counterfactual.columns for column in _IMPLIED_COLUMNS):
         result.update(_implied_summary(ref, low, by_fraction, result["shift_m"]))
+    if any(column in counterfactual.columns for column in _GRADIENT_COLUMNS):
+        result.update(_gradient_summary(ref, low, by_fraction))
     return result
+
+
+def _angles_deg(reference: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """Winkel in Grad zwischen den Zeilen zweier (n, 2)-Felder; `NaN`, wo eine der beiden Zeilen der Nullvektor ist.
+
+    `arctan2(|Kreuzprodukt|, Skalarprodukt)` statt `arccos` des Kosinus: für gleiche Vektoren ist das Kreuzprodukt genau 0,
+    der Winkel also genau 0,0 (kein Rauschen von 1e-7 Grad durch einen Kosinus knapp über 1).
+    """
+    cross = reference[:, 0] * other[:, 1] - reference[:, 1] * other[:, 0]
+    dot = (reference * other).sum(axis=1)
+    angle = np.degrees(np.arctan2(np.abs(cross), dot))
+    defined = (np.linalg.norm(reference, axis=1) > 0) & (np.linalg.norm(other, axis=1) > 0)
+    return np.where(defined, angle, np.nan)
+
+
+def _mean_or_nan(values: np.ndarray) -> float:
+    finite = values[np.isfinite(values)]
+    return float(finite.mean()) if len(finite) else math.nan
+
+
+def _gradient_summary(ref: pd.DataFrame, low: pd.DataFrame, by_fraction: dict) -> dict:
+    """Kennzahlen des lokalen Gradienten aus den Zeilen der Referenz, des Gegenwerts und aller anderen Fraktionen.
+
+    `grad_ref_norm`: Mittel von `||g(reference)||`; `grad_change`: Mittel von `||g(low) - g(reference)||`; `grad_change_rel`: ihr
+    Quotient (ist `grad_ref_norm` genau 0: `ValueError`, 0 / 0 oder x / 0 sagt nichts); `grad_angle_deg`: Mittel des Winkels
+    zwischen `g(low)` und `g(reference)` über die Entscheidungen, bei denen keiner der beiden Vektoren der Nullvektor ist (deren
+    Zahl steht in `grad_zero_decisions`; sind es alle, ist der Winkel `NaN`); `grad_angle_deg_by_fraction`: dasselbe für jede
+    andere Fraktion der Regel gegen die Referenz.
+    """
+    missing = [column for column in _GRADIENT_COLUMNS if column not in ref.columns]
+    if missing:
+        raise ValueError(f"Die Tabelle hat die Spalten {_GRADIENT_COLUMNS} nur unvollständig (gradient: {missing} fehlen)")
+    vectors = {key: rows[_GRADIENT_COLUMNS].to_numpy(dtype=float) for key, rows in (("ref", ref), ("low", low), *by_fraction.items())}
+    if not all(np.isfinite(v).all() for v in vectors.values()):
+        raise ValueError("Die Gradienten (gx, gy) sind nicht endlich")
+    g_ref, g_low = vectors["ref"], vectors["low"]
+    ref_norm = float(np.linalg.norm(g_ref, axis=1).mean())
+    change = float(np.linalg.norm(g_low - g_ref, axis=1).mean())
+    if ref_norm == 0.0:
+        raise ValueError(f"grad_change_rel ist nicht definiert: Mittel von ||g(reference)|| (grad_ref_norm) ist 0, grad_change ist {change:g}")
+    angles = _angles_deg(g_ref, g_low)
+    return {
+        "grad_ref_norm": ref_norm, "grad_change": change, "grad_change_rel": change / ref_norm,
+        "grad_angle_deg": _mean_or_nan(angles), "grad_zero_decisions": int(np.isnan(angles).sum()),
+        "grad_angle_deg_by_fraction": {f: _mean_or_nan(_angles_deg(g_ref, vectors[f])) for f in by_fraction},
+    }
 
 
 def _implied_summary(ref: pd.DataFrame, low: pd.DataFrame, by_fraction: dict, shift_m: float) -> dict:

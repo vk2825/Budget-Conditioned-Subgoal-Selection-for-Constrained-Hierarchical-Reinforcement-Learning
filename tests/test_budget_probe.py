@@ -551,6 +551,320 @@ def test_summarize_probe_rejects_partial_or_non_finite_implied_columns():
         summarize_probe(broken, goal_scale=3.0, rule=rule)
 
 
+# ----- Lokaler Gradient am Critic (gradient_lambda) -----
+
+GRADIENT_COLUMNS = ["gx", "gy"]
+GRADIENT_NAMES = ("grad_ref_norm", "grad_change", "grad_change_rel", "grad_angle_deg", "grad_zero_decisions",
+                  "grad_angle_deg_by_fraction")
+REVERSED_RULE = {"fractions": FRACTIONS, "reference_fraction": 0.0, "low_fraction": 1.0}
+
+
+class _CostCritic(nn.Module):
+    """Kosten-Critic Qc = bx * (b_t/B) * a_x + ay * a_y; die Budget-Spalte ist die letzte Beobachtungsspalte (CHRL)."""
+
+    def __init__(self, bx=1.0, ay=0.0):
+        super().__init__()
+        self.bx, self.ay = bx, ay
+
+    def forward(self, obs, act):
+        return self.bx * obs[:, OBS_DIM] * act[:, 0] + self.ay * act[:, 1]
+
+
+def _grad_agent(bx=1.0, ay=0.0, hiro=HIRO) -> HiroAgent:
+    """CHRL-Agent mit Critics von Hand: min(Qr) = a_x. Bei lambda = 1 ist J = a_x - bx * b * a_x - ay * a_y."""
+    agent = _sensitive(hiro)
+    agent.high.reward_critics = nn.ModuleList([_Const(0.0), _Const(1.0)])
+    agent.high.cost_critic = _CostCritic(bx, ay)
+    return agent
+
+
+def _probe_gradient(agent, n_episodes=3, fractions=FRACTIONS, lam=1.0, reference=1.0, env=None, **kwargs):
+    env = env if env is not None else FakeEvalEnv(cost=1.0, budget=25.0, episode_len=10)
+    return probe_budget_input(agent, env, K, 25.0, 10, n_episodes, 1_000_000, fractions, hazards_fn=_hazards,
+                              gradient_lambda=lam, reference_fraction=reference, **kwargs)
+
+
+def _g(table: pd.DataFrame, fraction: float, decision: int = 0) -> list:
+    rows = table[(table["decision"] == decision) & np.isclose(table["fraction"], fraction)]
+    return rows[GRADIENT_COLUMNS].iloc[0].tolist()
+
+
+def test_gradient_off_is_unchanged():
+    agent = _sensitive()
+    plain = _probe(agent)
+    off = probe_budget_input(agent, FakeEvalEnv(cost=1.0, budget=25.0, episode_len=10), K, 25.0, 10, 3, 1_000_000, FRACTIONS,
+                             hazards_fn=_hazards, gradient_lambda=None)
+    for a, b in zip(plain, off):
+        pd.testing.assert_frame_equal(a, b)
+    assert not set(GRADIENT_COLUMNS) & set(plain[1].columns)
+    on = _probe_gradient(agent)
+    pd.testing.assert_frame_equal(plain[0], on[0])  # die tatsächlichen Entscheidungen bleiben gleich
+    pd.testing.assert_frame_equal(plain[1], on[1].drop(columns=GRADIENT_COLUMNS))  # Subziele und Reihenfolge unverändert
+    assert list(on[1].columns) == [*plain[1].columns, *GRADIENT_COLUMNS]
+    # zusammen mit den beiden anderen Messungen: alle Spalten, Reihenfolge qc, implied_*, gx, gy
+    everything = probe_budget_input(agent, FakeEvalEnv(cost=1.0, budget=25.0, episode_len=10), K, 25.0, 10, 3, 1_000_000, FRACTIONS,
+                                    hazards_fn=_hazards, with_critic=True, implied_lambda=1.0, implied_grid=5, gradient_lambda=1.0,
+                                    reference_fraction=1.0)
+    assert list(everything[1].columns) == [*plain[1].columns, "qc", *IMPLIED_COLUMNS, *GRADIENT_COLUMNS]
+    pd.testing.assert_frame_equal(on[1], everything[1][list(on[1].columns)])  # gx, gy hängen nicht von den anderen Messungen ab
+
+
+def test_gradient_hand_calculation():
+    # Fall 1: Qc = b * a_x, lambda = 1: J = (1 - b) * a_x, Gradient (1 - b, 0)
+    _, table = _probe_gradient(_grad_agent(1.0, 0.0), fractions=[1.0, 0.5, 0.0])
+    for decision in (0, 1):
+        assert _g(table, 1.0, decision) == [0.0, 0.0]  # bei b = 1 der Nullvektor
+        assert _g(table, 0.5, decision) == pytest.approx([0.5, 0.0])
+        assert _g(table, 0.0, decision) == pytest.approx([1.0, 0.0])
+    # Fall 2: Qc = b * a_x + 0.5 * a_y: J = (1 - b) * a_x - 0.5 * a_y, Gradient (1 - b, -0.5)
+    _, table2 = _probe_gradient(_grad_agent(1.0, 0.5), fractions=[1.0, 0.5, 0.0])
+    assert _g(table2, 1.0) == pytest.approx([0.0, -0.5]) and _g(table2, 0.5) == pytest.approx([0.5, -0.5])
+    assert _g(table2, 0.0) == pytest.approx([1.0, -0.5])
+    rule = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+    result = summarize_probe(table2, goal_scale=HIRO.goal_scale, rule=rule)
+    assert result["grad_ref_norm"] == pytest.approx(0.5)  # |(0, -0.5)|
+    assert result["grad_change"] == pytest.approx(1.0)  # |(1, -0.5) - (0, -0.5)| = |(1, 0)|
+    assert result["grad_change_rel"] == pytest.approx(2.0)
+    assert result["grad_angle_deg"] == pytest.approx(math.degrees(math.atan(2.0)))  # tan = 1 / 0,5: 63,4349 Grad
+    assert result["grad_zero_decisions"] == 0
+    # Fraktion 0,5: (0,5; -0,5) gegen (0; -0,5): tan = 0,5 / 0,5 = 1: 45 Grad
+    assert result["grad_angle_deg_by_fraction"] == pytest.approx({0.5: 45.0, 0.0: math.degrees(math.atan(2.0))})
+    # Fall 3: Qc = 0.5 * a_y hängt nicht von b ab: Gradient (1, -0.5) bei jeder Fraktion
+    _, table3 = _probe_gradient(_grad_agent(0.0, 0.5), fractions=[1.0, 0.5, 0.0])
+    for fraction in (1.0, 0.5, 0.0):
+        assert _g(table3, fraction) == pytest.approx([1.0, -0.5])
+    result3 = summarize_probe(table3, goal_scale=HIRO.goal_scale, rule=rule)
+    assert result3["grad_change"] == 0.0 and result3["grad_angle_deg"] == 0.0
+    assert result3["grad_ref_norm"] == pytest.approx(math.hypot(1.0, 0.5))
+    assert result3["grad_change_rel"] == 0.0
+    assert result3["grad_angle_deg_by_fraction"] == {0.5: 0.0, 0.0: 0.0}
+
+
+def test_gradient_lambda_weights_the_cost_critic():
+    # J = a_x - lam * b * a_x: bei b = 1 und lam = 2 ist der Gradient (-1, 0), bei b = 0 gleich (1, 0): ein Winkel von 180 Grad
+    _, table = _probe_gradient(_grad_agent(1.0, 0.0), fractions=[1.0, 0.0], lam=2.0)
+    assert _g(table, 1.0) == pytest.approx([-1.0, 0.0]) and _g(table, 0.0) == pytest.approx([1.0, 0.0])
+    result = summarize_probe(table, goal_scale=HIRO.goal_scale, rule={"fractions": [1.0, 0.0], "reference_fraction": 1.0,
+                                                                      "low_fraction": 0.0})
+    assert result["grad_angle_deg"] == pytest.approx(180.0)
+    assert result["grad_change"] == pytest.approx(2.0) and result["grad_ref_norm"] == pytest.approx(1.0)
+
+
+def test_baseline_gradient_change_is_zero():
+    agent = _agent(use_budget=False)  # zufällige Critics, keine Budget-Eingabe: alle Fraktionen geben dieselbe Eingabe
+    _, table = _probe_gradient(agent)
+    assert (table.groupby(["episode", "decision"])[GRADIENT_COLUMNS].nunique() == 1).all().all()
+    result = summarize_probe(table, goal_scale=HIRO.goal_scale, rule=RULE)
+    assert result["grad_ref_norm"] > 0.0  # der Nullvektor-Fall ist es nicht
+    assert result["grad_change"] == 0.0 and result["grad_change_rel"] == 0.0
+    assert result["grad_angle_deg"] == 0.0 and result["grad_zero_decisions"] == 0
+    assert result["grad_angle_deg_by_fraction"] == {0.8: 0.0, 0.0: 0.0}
+
+
+def test_gradient_zero_vector_is_reported():
+    # Fall 1: bei b = 1 ist der Gradient der Nullvektor. Mit der Referenz b = 0 steht er bei jeder Entscheidung im Gegenwert b = 1.
+    _, table = _probe_gradient(_grad_agent(1.0, 0.0), reference=0.0)
+    result = summarize_probe(table, goal_scale=HIRO.goal_scale, rule=REVERSED_RULE)
+    n = result["n_decisions"]
+    assert n == 3 * (10 // K) and result["grad_zero_decisions"] == n  # gezählt, nicht still weggelassen
+    assert math.isnan(result["grad_angle_deg"])  # alle ausgeschlossen: kein Winkel (0 wäre falsch)
+    assert result["grad_ref_norm"] == pytest.approx(1.0) and result["grad_change"] == pytest.approx(1.0)
+    assert result["grad_change_rel"] == pytest.approx(1.0)
+    by = result["grad_angle_deg_by_fraction"]
+    assert math.isnan(by[1.0]) and by[0.8] == 0.0  # (0,2; 0) liegt parallel zu (1; 0)
+    # mit der Referenz b = 1 ist der Gradient der Referenz überall 0: grad_change_rel ist nicht definiert
+    _, table_ref = _probe_gradient(_grad_agent(1.0, 0.0))
+    with pytest.raises(ValueError, match="grad_ref_norm"):
+        summarize_probe(table_ref, goal_scale=HIRO.goal_scale, rule=RULE)
+
+
+def test_gradient_uses_the_reference_action_for_all_fractions():
+    seen = {"reward": [], "cost": []}
+
+    class Spy(nn.Module):
+        def __init__(self, inner, key):
+            super().__init__()
+            self.inner, self.key = inner, key
+
+        def forward(self, obs, act):
+            seen[self.key].append((obs.detach().clone(), act.detach().clone(), act.requires_grad, torch.is_grad_enabled()))
+            return self.inner(obs, act)
+
+    agent = _grad_agent(1.0, 0.5)
+    agent.high.reward_critics = nn.ModuleList([Spy(c, "reward") for c in agent.high.reward_critics])
+    agent.high.cost_critic = Spy(agent.high.cost_critic, "cost")
+    fractions = [1.0, 0.5, 0.0]
+    _, table = _probe_gradient(agent, n_episodes=1, fractions=fractions, reference=0.5)
+    pairs = len(table)
+    assert pairs == 2 * 3 and len(seen["reward"]) == 2 * pairs and len(seen["cost"]) == pairs
+    obs0 = np.zeros(OBS_DIM, dtype=np.float32)  # Beobachtung der Fake-Umgebung nach dem Reset
+    at_reference = agent.high.act(agent.high_obs(obs0, 0.5 * 25.0, 25.0), deterministic=True)
+    at_low = agent.high.act(agent.high_obs(obs0, 0.0, 25.0), deterministic=True)
+    assert not np.allclose(at_reference, at_low, atol=1e-3)  # sonst unterschiede der Test die beiden Aktionen nicht
+    for key in ("reward", "cost"):
+        per_pair = seen[key][::2] if key == "reward" else seen[key]  # zwei Reward-Critics: zwei Abfragen je Paar
+        for index, (obs, act, requires_grad, grad_enabled) in enumerate(per_pair):
+            assert requires_grad and grad_enabled  # die Aktion ist das abgeleitete Blatt
+            assert obs.shape == (1, OBS_DIM + 1) and act.shape == (1, 2)
+            assert obs[0, -1].item() == pytest.approx(fractions[index % 3])  # die Fraktion steckt in der letzten Spalte
+            first_of_decision = per_pair[(index // 3) * 3][1]
+            assert torch.equal(act, first_of_decision)  # dieselbe Aktion bei jeder Fraktion der Entscheidung
+    decision0 = [act for _, act, _, _ in seen["cost"][:3]]
+    assert np.allclose(decision0[0][0].numpy(), at_reference, atol=1e-6)  # die Aktion der Referenzfraktion
+
+
+def test_gradient_does_not_add_environment_steps_nor_touch_the_parameters():
+    class CountingEnv(FakeEvalEnv):
+        steps = 0
+
+        def step(self, action):
+            type(self).steps += 1
+            return super().step(action)
+
+    agent = _sensitive()
+    modules = {"actor": agent.high.actor, "reward": agent.high.reward_critics, "cost": agent.high.cost_critic}
+    before = {key: [p.detach().clone() for p in module.parameters()] for key, module in modules.items()}
+    CountingEnv.steps = 0
+    _probe_gradient(agent, n_episodes=2, fractions=[1.0, 0.8, 0.5, 0.25, 0.0], env=CountingEnv(cost=1.0))
+    assert CountingEnv.steps == 2 * 10
+    assert all(p.grad is None for level in (agent.low, agent.high) for p in level.actor.parameters())
+    assert all(p.grad is None for p in agent.high.cost_critic.parameters())
+    assert all(p.grad is None for c in agent.high.reward_critics for p in c.parameters())  # nichts hat Gradienten gesammelt
+    for key, module in modules.items():
+        assert all(torch.equal(p, old) for p, old in zip(module.parameters(), before[key]))  # Parameter unverändert
+
+
+def test_gradient_matches_a_finite_difference_of_the_objective():
+    agent = _sensitive()  # zufällige Critics mit Budget-Eingabe: der Gradient ist nicht von Hand ablesbar
+    lam, fractions = 0.7, [1.0, 0.4, 0.0]
+    _, table = _probe_gradient(agent, n_episodes=1, fractions=fractions, lam=lam)
+    obs0 = np.zeros(OBS_DIM, dtype=np.float32)
+    reference = agent.high.act(agent.high_obs(obs0, 25.0, 25.0), deterministic=True).astype(np.float64)
+
+    def objective(fraction, action):
+        obs = torch.as_tensor(agent.high_obs(obs0, fraction * 25.0, 25.0), dtype=torch.float32).unsqueeze(0)
+        act = torch.as_tensor(action, dtype=torch.float32).unsqueeze(0)
+        with torch.no_grad():
+            q = torch.min(*(c(obs, act) for c in agent.high.reward_critics))
+            return float(q - lam * agent.high.cost_critic(obs, act))
+
+    eps = 1e-2
+    for fraction in fractions:
+        expected = [(objective(fraction, reference + eps * e) - objective(fraction, reference - eps * e)) / (2 * eps)
+                    for e in np.eye(2)]
+        assert _g(table, fraction) == pytest.approx(expected, abs=2e-3)
+    assert not np.allclose(_g(table, 1.0), _g(table, 0.0), atol=1e-4)  # die Budget-Spalte verändert den Gradienten
+
+
+def test_the_gradient_input_follows_the_floor_of_the_agent_like_the_policy():
+    hiro = dataclasses.replace(HIRO, budget_floor=0.5)
+    _, table = _probe_gradient(_grad_agent(1.0, 0.5, hiro), n_episodes=1, fractions=[1.0, 0.5, 0.0])
+    assert _g(table, 0.0) == _g(table, 0.5) == pytest.approx([0.5, -0.5])  # unterhalb der Untergrenze dieselbe Eingabe
+    assert _g(table, 1.0) == pytest.approx([0.0, -0.5])
+
+
+@pytest.mark.parametrize("bad", [-0.1, float("nan"), float("inf"), True, "1"])
+def test_gradient_lambda_must_be_finite_nonnegative(bad):
+    with pytest.raises(ValueError, match="gradient_lambda"):
+        _probe_gradient(_sensitive(), lam=bad)
+
+
+def test_gradient_needs_a_reference_fraction_from_the_fractions_and_a_cost_critic():
+    with pytest.raises(ValueError, match="reference_fraction"):
+        _probe_gradient(_sensitive(), reference=None)
+    with pytest.raises(ValueError, match="reference_fraction"):
+        _probe_gradient(_sensitive(), reference=0.9)
+    agent = _sensitive()
+    agent.high.cost_critic = None
+    with pytest.raises(ValueError, match="gradient_lambda"):
+        _probe_gradient(agent)
+
+
+def test_critics_that_do_not_depend_on_the_action_give_the_zero_gradient():
+    class Flat(nn.Module):
+        def forward(self, obs, act):
+            return torch.zeros(len(obs))  # kein Rechengraph, hängt von nichts ab
+
+    agent = _grad_agent()
+    agent.high.reward_critics = nn.ModuleList([Flat(), Flat()])
+    agent.high.cost_critic = Flat()
+    _, table = _probe_gradient(agent, n_episodes=1)
+    assert (table[GRADIENT_COLUMNS].to_numpy() == 0.0).all()
+
+
+def test_a_non_finite_gradient_is_an_error():
+    class Broken(nn.Module):
+        def forward(self, obs, act):
+            return act[:, 0] * float("nan")
+
+    agent = _grad_agent()
+    agent.high.cost_critic = Broken()
+    with pytest.raises(ValueError, match="nicht endlich"):
+        _probe_gradient(agent)
+
+
+def _grad_table() -> pd.DataFrame:
+    """Zwei Entscheidungen, drei Fraktionen, Gradienten von Hand (gx, gy); Handrechnung im Test darunter."""
+    table = _table()
+    table["gx"] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    table["gy"] = [0.0, 1.0, 1.0, 2.0, 0.0, -2.0]
+    return table
+
+
+GRAD_RULE = {"fractions": [1.0, 0.5, 0.0], "reference_fraction": 1.0, "low_fraction": 0.0}
+
+
+def test_summarize_probe_gradient_matches_a_hand_calculation():
+    result = summarize_probe(_grad_table(), goal_scale=3.0, rule=GRAD_RULE)
+    # Entscheidung 0: g(ref) = (1, 0), g(low) = (0, 1); Entscheidung 1: g(ref) = (0, 2), g(low) = (0, -2)
+    assert result["grad_ref_norm"] == pytest.approx(1.5)  # (1 + 2) / 2
+    assert result["grad_change"] == pytest.approx((math.sqrt(2.0) + 4.0) / 2)  # |(-1, 1)| und |(0, -4)|
+    assert result["grad_change_rel"] == pytest.approx((math.sqrt(2.0) + 4.0) / 2 / 1.5)
+    assert result["grad_angle_deg"] == pytest.approx((90.0 + 180.0) / 2)
+    assert result["grad_zero_decisions"] == 0
+    # Fraktion 0,5: Entscheidung 0: (1, 1) gegen (1, 0): 45 Grad; Entscheidung 1: Nullvektor, ausgeschlossen
+    assert result["grad_angle_deg_by_fraction"] == pytest.approx({0.5: 45.0, 0.0: 135.0})
+
+
+def test_summarize_probe_gradient_excludes_zero_vectors_from_the_angle_and_counts_them():
+    table = _grad_table()
+    table.loc[(table["decision"] == 1) & (table["fraction"] == 0.0), ["gx", "gy"]] = 0.0  # Entscheidung 1: g(low) = Nullvektor
+    result = summarize_probe(table, goal_scale=3.0, rule=GRAD_RULE)
+    assert result["grad_zero_decisions"] == 1
+    assert result["grad_angle_deg"] == pytest.approx(90.0)  # nur Entscheidung 0 zählt für den Winkel
+    assert result["grad_change"] == pytest.approx((math.sqrt(2.0) + 2.0) / 2)  # Entscheidung 1: |(0, 0) - (0, 2)| = 2
+    assert result["grad_ref_norm"] == pytest.approx(1.5)  # die Länge ist auch für den Nullvektor definiert
+    assert result["grad_angle_deg_by_fraction"][0.0] == pytest.approx(90.0)
+    assert result["grad_angle_deg_by_fraction"][0.5] == pytest.approx(45.0)
+
+
+def test_summarize_probe_gradient_angle_of_identical_vectors_is_exactly_zero_and_known_angles_are_exact():
+    table = _table()
+    table["gx"] = [0.1, 0.1, 0.1, 0.7, 0.7, 0.7]  # identisch bei allen Fraktionen: arccos des Kosinus hätte hier Rauschen
+    table["gy"] = [0.3, 0.3, 0.3, 0.2, 0.2, 0.2]
+    result = summarize_probe(table, goal_scale=3.0, rule=GRAD_RULE)
+    assert result["grad_angle_deg"] == 0.0 and result["grad_change"] == 0.0
+    assert all(angle == 0.0 for angle in result["grad_angle_deg_by_fraction"].values())
+    rotated = _table()
+    rotated["gx"] = [1.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+    rotated["gy"] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]  # g(reference) = (1, 0), g(low) = (0, 1)
+    assert summarize_probe(rotated, goal_scale=3.0, rule=GRAD_RULE)["grad_angle_deg"] == pytest.approx(90.0, abs=1e-12)
+
+
+def test_summarize_probe_gradient_without_columns_has_none_of_the_new_keys_and_rejects_partial_or_non_finite_ones():
+    assert not set(GRADIENT_NAMES) & set(summarize_probe(_table(), goal_scale=3.0, rule=GRAD_RULE))
+    with pytest.raises(ValueError, match="gx"):
+        summarize_probe(_grad_table().drop(columns="gy"), goal_scale=3.0, rule=GRAD_RULE)
+    broken = _grad_table()
+    broken.loc[0, "gx"] = np.nan
+    with pytest.raises(ValueError, match="nicht endlich"):
+        summarize_probe(broken, goal_scale=3.0, rule=GRAD_RULE)
+    zero = _grad_table()
+    zero[["gx", "gy"]] = 0.0
+    with pytest.raises(ValueError, match="grad_ref_norm"):  # nur ein ehrlicher Fehler, wenn der Nenner 0 ist
+        summarize_probe(zero, goal_scale=3.0, rule=GRAD_RULE)
+
+
 # ----- Skript -----
 
 def _load_script():
@@ -926,6 +1240,161 @@ def test_the_shipped_interaction_rule_is_the_critic_rule_plus_the_implied_settin
     stored = json.loads((tmp_path / "out" / f"{runs[0].name}.json").read_text(encoding="utf-8"))
     assert stored["n_episodes"] == 20 and stored["implied"] == {"grid_points": 21} and "qc_shift" in stored
     assert all(np.isfinite(stored[key]) for key in IMPLIED_NAMES if key != "responsiveness")
+
+
+# ----- Skript: lokaler Gradient am Critic (Regelschlüssel `gradient`) -----
+
+GRADIENT_METRICS = ("grad_ref_norm", "grad_change", "grad_change_rel", "grad_angle_deg")
+
+
+def test_script_gradient_columns_only_with_rule_key(tmp_path, script, three_chrl_and_a_baseline, capsys):
+    runs, baseline = three_chrl_and_a_baseline
+    out_plain, out_grad = tmp_path / "plain", tmp_path / "grad"
+    # ohne den Schlüssel: nichts davon in JSON, Tabellen oder Übersicht
+    assert _call(script, *_args([*runs, baseline], _rule_file(tmp_path / "plain.yaml"), out_plain, "--include-baseline")) == 0
+    for path in [*out_plain.glob("*.json"), out_plain / "budget_probe_runs.csv", out_plain / "budget_probe_cells.csv"]:
+        text = path.read_text(encoding="utf-8")
+        assert "grad_" not in text and "gradient" not in text
+    assert "grad_" not in capsys.readouterr().out
+    # mit dem Schlüssel
+    rule = _rule_file(tmp_path / "grad.yaml", gradient=True)
+    assert _call(script, *_args([*runs, baseline], rule, out_grad, "--include-baseline")) == 0
+    stored = json.loads((out_grad / f"{runs[1].name}.json").read_text(encoding="utf-8"))
+    assert stored["gradient"] is True and stored["gradient_lambda"] == pytest.approx(0.3) and "implied" not in stored
+    for key in GRADIENT_NAMES:
+        assert key in stored, key
+    assert all(np.isfinite(stored[key]) for key in (*GRADIENT_METRICS, "grad_zero_decisions"))
+    assert isinstance(stored["grad_zero_decisions"], int) and set(stored["grad_angle_deg_by_fraction"]) == {"0.5", "0"}
+    control = json.loads((out_grad / f"{baseline.name}.json").read_text(encoding="utf-8"))
+    assert control["grad_change"] == 0.0 and control["grad_change_rel"] == 0.0 and control["grad_angle_deg"] == 0.0
+    table = pd.read_csv(out_grad / "budget_probe_runs.csv")
+    assert {*GRADIENT_METRICS, "grad_zero_decisions", "gradient_lambda", "grad_angle_deg_at_0.5", "grad_angle_deg_at_0"} <= set(table.columns)
+    assert "grad_angle_deg_by_fraction" not in table.columns
+    cells = pd.read_csv(out_grad / "budget_probe_cells.csv").set_index("system")
+    values = [json.loads((out_grad / f"{run.name}.json").read_text(encoding="utf-8")) for run in runs]
+    for metric in GRADIENT_METRICS:
+        series = [v[metric] for v in values]
+        low, high = t_interval(series, 0.05)
+        assert cells.loc["chrl", metric] == pytest.approx(np.mean(series))
+        assert cells.loc["chrl", f"{metric}_ci_t_low"] == pytest.approx(low)
+        assert cells.loc["chrl", f"{metric}_ci_t_high"] == pytest.approx(high)
+    assert cells.loc["hiro_baseline", "grad_change"] == 0.0 and cells.loc["hiro_baseline", "grad_angle_deg"] == 0.0
+    assert "grad_angle_deg" in capsys.readouterr().out
+    # die Kennzahlen der Policy sind mit und ohne die Abfrage gleich
+    plain = pd.read_csv(out_plain / "budget_probe_runs.csv")
+    for metric in ("shift_m", "shift_rel", "delta_clear", "frac_positive"):
+        assert plain[metric].tolist() == pytest.approx(table[metric].tolist())
+
+
+def test_script_shows_an_undefined_angle_as_null_and_skips_it_in_the_cells(tmp_path, script, three_chrl_and_a_baseline, monkeypatch, capsys):
+    runs, _ = three_chrl_and_a_baseline
+    real = script.probe_budget_input
+
+    def zero_low(*args, **kwargs):
+        actual, table = real(*args, **kwargs)
+        table.loc[table["fraction"] == 0.0, GRADIENT_COLUMNS] = 0.0  # g(low) = Nullvektor bei jeder Entscheidung: kein Winkel
+        return actual, table
+
+    monkeypatch.setattr(script, "probe_budget_input", zero_low)
+    out = tmp_path / "out"
+    assert _call(script, *_args(runs, _rule_file(tmp_path / "r.yaml", gradient=True), out)) == 0
+    stored = json.loads((out / f"{runs[0].name}.json").read_text(encoding="utf-8"))
+    assert stored["grad_angle_deg"] is None and stored["grad_angle_deg_by_fraction"]["0"] is None  # null, kein NaN
+    assert stored["grad_zero_decisions"] == stored["n_decisions"] and np.isfinite(stored["grad_angle_deg_by_fraction"]["0.5"])
+    text = (out / "budget_probe_runs.csv").read_text(encoding="utf-8")
+    assert "nan" not in text.lower()  # ein leeres Feld
+    assert math.isnan(pd.read_csv(out / "budget_probe_runs.csv").loc[0, "grad_angle_deg"])
+    cells = pd.read_csv(out / "budget_probe_cells.csv")
+    assert math.isnan(cells.loc[0, "grad_angle_deg"]) and np.isfinite(cells.loc[0, "grad_change"])
+    assert "grad_angle_deg ist in 3 von 3 Läufen NaN" in capsys.readouterr().err
+
+
+def test_script_combines_critic_implied_and_gradient_in_one_rule(tmp_path, script, three_chrl_and_a_baseline):
+    runs, baseline = three_chrl_and_a_baseline
+    out_all, out_grad = tmp_path / "all", tmp_path / "grad"
+    rule = _rule_file(tmp_path / "all.yaml", critic=True, implied=IMPLIED, gradient=True)
+    assert _call(script, *_args([*runs, baseline], rule, out_all, "--include-baseline")) == 0
+    stored = json.loads((out_all / f"{runs[1].name}.json").read_text(encoding="utf-8"))
+    for key in (*GRADIENT_NAMES, *IMPLIED_NAMES, "qc_shift", "qc_shift_rel", "implied_lambda", "gradient_lambda"):
+        assert key in stored, key
+    assert stored["implied"] == IMPLIED and stored["gradient"] is True and stored["critic"] is True
+    table = pd.read_csv(out_all / "budget_probe_runs.csv")
+    assert {*GRADIENT_METRICS, *IMPLIED_NAMES, "qc_shift", "qc_shift_rel"} <= set(table.columns)
+    cells = pd.read_csv(out_all / "budget_probe_cells.csv")
+    assert {*GRADIENT_METRICS, *IMPLIED_NAMES, "qc_shift"} <= set(cells.columns)
+    # der Gradient allein ergibt dieselben Zahlen wie in der Kombination
+    assert _call(script, *_args([*runs, baseline], _rule_file(tmp_path / "g.yaml", gradient=True), out_grad, "--include-baseline")) == 0
+    alone = pd.read_csv(out_grad / "budget_probe_runs.csv")
+    for metric in GRADIENT_METRICS:
+        assert alone[metric].tolist() == pytest.approx(table[metric].tolist())
+
+
+def test_script_passes_lambda_from_the_summary_and_the_reference_fraction_to_the_gradient(tmp_path, script, monkeypatch):
+    run = _run(tmp_path, "chrl_B25_T10_s0", multiplier_mean_last_fifth=0.7)
+    seen = []
+    real = script.probe_budget_input
+    monkeypatch.setattr(script, "probe_budget_input", lambda *a, **k: (seen.append(
+        (k["gradient_lambda"], k["implied_lambda"], k["reference_fraction"])), real(*a, **k))[1])
+    rule = _rule_file(tmp_path / "r.yaml", gradient=True, reference_fraction=0.5)
+    assert _call(script, *_args([run], rule, tmp_path / "out")) == 0
+    assert seen == [(0.7, None, 0.5)]  # lambda nur für die Messung, die danach fragt
+    stored = json.loads((tmp_path / "out" / f"{run.name}.json").read_text(encoding="utf-8"))
+    assert stored["gradient_lambda"] == pytest.approx(0.7) and "implied_lambda" not in stored
+
+
+@pytest.mark.parametrize("lam", [-0.5, float("nan"), float("inf"), "0.3", True, None])
+def test_a_bad_multiplier_fails_that_run_under_a_gradient_rule(tmp_path, script, three_chrl_and_a_baseline, capsys, lam):
+    runs, _ = three_chrl_and_a_baseline
+    broken = _run(tmp_path, "chrl_B25_T10_s9", seed=9, multiplier_mean_last_fifth=lam)
+    rule, out = _rule_file(tmp_path / "rule.yaml", gradient=True), tmp_path / "out"
+    assert _call(script, *_args([broken, *runs], rule, out)) == 1
+    assert len(list(out.glob("*.json"))) == 3 and len(pd.read_csv(out / "budget_probe_runs.csv")) == 3
+    assert "multiplier_mean_last_fifth" in capsys.readouterr().err
+
+
+def test_a_missing_multiplier_fails_that_run_only_when_the_rule_asks_for_the_gradient(tmp_path, script, three_chrl_and_a_baseline, capsys):
+    runs, _ = three_chrl_and_a_baseline
+    without = _run(tmp_path, "chrl_B25_T10_s9", seed=9)
+    assert _call(script, *_args([without], _rule_file(tmp_path / "plain.yaml"), tmp_path / "plain")) == 0
+    assert _call(script, *_args([without, *runs], _rule_file(tmp_path / "rule.yaml", gradient=True), tmp_path / "out")) == 1
+    assert "multiplier_mean_last_fifth" in capsys.readouterr().err
+    assert len(list((tmp_path / "out").glob("*.json"))) == 3
+
+
+def test_a_stored_result_matches_only_with_the_same_gradient_setting_and_multiplier(tmp_path, script, three_chrl_and_a_baseline, monkeypatch):
+    runs, _ = three_chrl_and_a_baseline
+    out = tmp_path / "out"
+    plain, grad = _rule_file(tmp_path / "plain.yaml"), _rule_file(tmp_path / "grad.yaml", gradient=True)
+    calls = []
+    real = script.probe_budget_input
+    monkeypatch.setattr(script, "probe_budget_input", lambda *a, **k: (calls.append(k["gradient_lambda"]), real(*a, **k))[1])
+    one = runs[:1]
+    assert _call(script, *_args(one, plain, out)) == 0 and calls == [None]
+    assert _call(script, *_args(one, grad, out)) == 0 and calls == [None, 0.3]  # Ergebnis ohne `gradient`: neu
+    assert _call(script, *_args(one, grad, out)) == 0 and len(calls) == 2  # passend: übersprungen
+    assert _call(script, *_args(one, plain, out)) == 0 and len(calls) == 3  # Ergebnis mit `gradient`, Regel ohne: neu
+    assert "grad" not in (out / f"{runs[0].name}.json").read_text(encoding="utf-8")
+    assert _call(script, *_args(one, grad, out)) == 0 and len(calls) == 4
+    _run(tmp_path, runs[0].name, model_seed=0, seed=0, multiplier_mean_last_fifth=0.9)  # dasselbe Modell, anderes lambda
+    assert _call(script, *_args(one, grad, out)) == 0 and calls[-1] == 0.9 and len(calls) == 5
+    assert _call(script, *_args(one, grad, out)) == 0 and len(calls) == 5
+
+
+def test_the_tables_ignore_results_of_another_gradient_setting(tmp_path, script, three_chrl_and_a_baseline):
+    runs, _ = three_chrl_and_a_baseline
+    out = tmp_path / "out"
+    assert _call(script, *_args(runs[:2], _rule_file(tmp_path / "grad.yaml", gradient=True), out)) == 0
+    assert _call(script, *_args(runs[2:], _rule_file(tmp_path / "plain.yaml"), out)) == 0
+    assert len(pd.read_csv(out / "budget_probe_runs.csv")) == 1  # nur das passende Ergebnis
+    assert "grad_" not in (out / "budget_probe_runs.csv").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None, [True], {}])
+def test_a_gradient_flag_that_is_not_a_boolean_aborts_with_two(tmp_path, script, three_chrl_and_a_baseline, value):
+    runs, _ = three_chrl_and_a_baseline
+    rule, out = _rule_file(tmp_path / "rule.yaml", gradient=value), tmp_path / "out"
+    assert _call(script, *_args(runs, rule, out)) == 2
+    assert not out.exists()
 
 
 def test_script_runs_torch_with_one_thread(script, monkeypatch):

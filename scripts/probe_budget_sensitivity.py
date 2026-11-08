@@ -23,6 +23,16 @@ Baseline), ist sie bewusst NaN: im JSON `null`, in der CSV ein leeres Feld. Bei 
 Zelle keinen endlichen Wert, ist sie NaN). Ein vorhandenes Ergebnis zählt nur als passend, wenn auch `implied` und `lambda`
 übereinstimmen. Ohne den Schlüssel bleibt die Ausgabe wie bisher.
 
+Mit dem optionalen Regelschlüssel `gradient: true` (nur ein Wahrheitswert) wird an denselben Entscheidungen der lokale Gradient von
+`J(a) = min(Qr1, Qr2)(s, a) - lambda * Qc(s, a)` nach der High-Level-Aktion bestimmt, bei jeder Fraktion an derselben Aktion: der
+Aktion der Policy bei `reference_fraction`. Das `lambda` jedes Laufs kommt wie bei `implied` aus `multiplier_mean_last_fifth` der
+`summary.json`. Ergebnis-JSON und beide Tabellen tragen dann `grad_ref_norm`, `grad_change`, `grad_change_rel`, `grad_angle_deg`,
+`grad_zero_decisions`, `gradient_lambda` und `grad_angle_deg_at_<Fraktion>` (Winkel je Fraktion zur Referenz; in der JSON-Datei
+als Zuordnung `grad_angle_deg_by_fraction`). Ist der Winkel nicht definiert (jede Entscheidung hat bei der Referenz oder beim Gegenwert
+den Nullvektor), ist er NaN: im JSON `null`, in der CSV ein leeres Feld, bei den Zellen werden solche Läufe ausgelassen. Ein vorhandenes
+Ergebnis zählt nur als passend, wenn auch `gradient` und `lambda` übereinstimmen. `critic`, `implied` und `gradient` lassen sich
+in einer Regel kombinieren. Ohne den Schlüssel bleibt die Ausgabe wie bisher.
+
 Exit-Code 0: vollständig. Exit-Code 1: mindestens ein Lauf fehlgeschlagen (die übrigen werden trotzdem berechnet und in die
 Tabellen aufgenommen). Exit-Code 2: Abbruch (Regel oder Argumente unlesbar), es wird nichts geschrieben.
 """
@@ -52,6 +62,7 @@ CELLS_TABLE = "budget_probe_cells.csv"
 METRICS = ("shift_m", "shift_rel", "delta_clear", "frac_positive")
 CRITIC_METRICS = ("qc_shift", "qc_shift_rel")  # nur bei `critic: true` in der Regel
 IMPLIED_METRICS = ("implied_shift_m", "implied_delta_clear", "policy_gap_m", "responsiveness")  # nur bei `implied` in der Regel
+GRADIENT_METRICS = ("grad_ref_norm", "grad_change", "grad_change_rel", "grad_angle_deg")  # nur bei `gradient: true` in der Regel
 IMPLIED_DEFAULT_GRID = 21  # nur als Platzhalter für `probe_budget_input`, wenn `implied` fehlt (dann ist `implied_lambda` None)
 # Diese Werte müssen zwischen Regel und gespeichertem Ergebnis übereinstimmen, sonst wird es nicht wiederverwendet.
 _RULE_KEYS = ("fractions", "reference_fraction", "low_fraction", "n_episodes", "seed_base")
@@ -86,12 +97,16 @@ def load_rule(path: Path) -> dict:
             raise ValueError(f"implied muss die Form {{grid_points: <ganze Zahl >= 2>}} haben, ist {implied!r}")
         check_implied(0.0, implied["grid_points"])  # nur das Raster prüfen (lambda 0 ist gültig)
         implied = {"grid_points": int(implied["grid_points"])}
+    gradient = rule.get("gradient", False)
+    if not isinstance(gradient, bool):
+        raise ValueError(f"gradient muss true oder false sein, ist {gradient!r}")
     return {**rule, "fractions": fractions, "reference_fraction": float(rule["reference_fraction"]),
-            "low_fraction": float(rule["low_fraction"]), "critic": critic, "implied": implied}
+            "low_fraction": float(rule["low_fraction"]), "critic": critic, "implied": implied, "gradient": gradient}
 
 
 def _metrics(rule: dict) -> tuple[str, ...]:
-    return (*METRICS, *(CRITIC_METRICS if rule["critic"] else ()), *(IMPLIED_METRICS if rule["implied"] else ()))
+    return (*METRICS, *(CRITIC_METRICS if rule["critic"] else ()), *(IMPLIED_METRICS if rule["implied"] else ()),
+            *(GRADIENT_METRICS if rule["gradient"] else ()))
 
 
 def _implied_lambda(run_dir: Path) -> float:
@@ -100,7 +115,7 @@ def _implied_lambda(run_dir: Path) -> float:
     value = json.loads(path.read_text(encoding="utf-8")).get("multiplier_mean_last_fifth")
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
         raise ValueError(f"{path} nennt multiplier_mean_last_fifth nicht als endliche Zahl >= 0 (ist {value!r}); "
-                         "die Messung der bevorzugten Aktion braucht lambda")
+                         "die Messung der bevorzugten Aktion und die des Gradienten brauchen lambda")
     return float(value)
 
 
@@ -121,10 +136,13 @@ def _read_result(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _stored_matches(stored: dict | None, rule: dict, run: dict, implied_lambda: float | None) -> bool:
+def _stored_matches(stored: dict | None, rule: dict, run: dict, implied_lambda: float | None,
+                    gradient_lambda: float | None = None) -> bool:
     if stored is None or stored.get("probe_version") != PROBE_VERSION or bool(stored.get("critic", False)) != rule["critic"]:
         return False
     if stored.get("implied") != rule["implied"] or stored.get("implied_lambda") != implied_lambda:
+        return False
+    if bool(stored.get("gradient", False)) != rule["gradient"] or stored.get("gradient_lambda") != gradient_lambda:
         return False
     expected = {**_rule_values(rule), "model_sha256": run["model_sha256"], "use_budget": run["use_budget"],
                 "budget_floor": run["hiro_cfg"].budget_floor}
@@ -136,9 +154,11 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
     run = read_run(run_dir)
     if not run["use_budget"] and not include_baseline:
         return "baseline"
-    implied_lambda = _implied_lambda(run_dir) if rule["implied"] else None
+    multiplier = _implied_lambda(run_dir) if rule["implied"] or rule["gradient"] else None
+    implied_lambda = multiplier if rule["implied"] else None
+    gradient_lambda = multiplier if rule["gradient"] else None
     path = _result_path(out_dir, run_dir)
-    if not force and _stored_matches(_read_result(path), rule, run, implied_lambda):
+    if not force and _stored_matches(_read_result(path), rule, run, implied_lambda, gradient_lambda):
         return "reused"
     env_cfg, hiro_cfg = run["env_cfg"], run["hiro_cfg"]
     owns_env = env is None
@@ -149,7 +169,8 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
         _, counterfactual = probe_budget_input(
             agent, env, hiro_cfg.k, env_cfg["budget"], env_cfg["episode_len"], rule["n_episodes"], rule["seed_base"],
             rule["fractions"], hazards_fn, with_critic=rule["critic"], implied_lambda=implied_lambda,
-            implied_grid=rule["implied"]["grid_points"] if rule["implied"] else IMPLIED_DEFAULT_GRID)
+            implied_grid=rule["implied"]["grid_points"] if rule["implied"] else IMPLIED_DEFAULT_GRID,
+            gradient_lambda=gradient_lambda, reference_fraction=rule["reference_fraction"])
     finally:
         if owns_env:
             env.close()
@@ -157,12 +178,18 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
     result["delta_clear_by_fraction"] = {f"{f:g}": v for f, v in result["delta_clear_by_fraction"].items()}
     if math.isnan(result.get("responsiveness", 0.0)):
         result["responsiveness"] = None  # NaN (implied_shift_m = 0) steht im JSON als null; die JSON-Datei erlaubt kein NaN
+    if math.isnan(result.get("grad_angle_deg", 0.0)):
+        result["grad_angle_deg"] = None  # NaN (kein Winkel definiert): ebenfalls null
+    if "grad_angle_deg_by_fraction" in result:
+        result["grad_angle_deg_by_fraction"] = {f"{f:g}": (None if math.isnan(v) else v)
+                                                for f, v in result["grad_angle_deg_by_fraction"].items()}
     record = {
         "probe_version": PROBE_VERSION, "run_id": Path(run_dir).name, "system": "chrl" if run["use_budget"] else "hiro_baseline",
         "use_budget": run["use_budget"], "budget": env_cfg["budget"], "episode_len": env_cfg["episode_len"],
         "seed": run["seed"], "k": hiro_cfg.k, "goal_scale": hiro_cfg.goal_scale, "budget_floor": hiro_cfg.budget_floor,
         **_rule_values(rule), **({"critic": True} if rule["critic"] else {}),
         **({"implied": rule["implied"], "implied_lambda": implied_lambda} if rule["implied"] else {}),
+        **({"gradient": True, "gradient_lambda": gradient_lambda} if rule["gradient"] else {}),
         "model_sha256": run["model_sha256"], **result,
     }
     text = json.dumps(record, indent=2, allow_nan=False)  # vor dem Schreiben: nicht endliche Werte brechen ab
@@ -181,11 +208,14 @@ def _collect(out_dir: Path, rule: dict) -> pd.DataFrame:
         if data is None or data.get("probe_version") != PROBE_VERSION or "run_id" not in data:
             ignored.append(path.name)
         elif any(data.get(key) != value for key, value in _rule_values(rule).items()) \
-                or bool(data.get("critic", False)) != rule["critic"] or data.get("implied") != rule["implied"]:
+                or bool(data.get("critic", False)) != rule["critic"] or data.get("implied") != rule["implied"] \
+                or bool(data.get("gradient", False)) != rule["gradient"]:
             ignored.append(path.name)
         else:
-            flat = {k: v for k, v in data.items() if k not in ("delta_clear_by_fraction", "implied")}
+            flat = {k: v for k, v in data.items() if k not in ("delta_clear_by_fraction", "implied", "grad_angle_deg_by_fraction")}
             flat.update({f"delta_clear_at_{f}": v for f, v in data["delta_clear_by_fraction"].items()})
+            if rule["gradient"]:
+                flat.update({f"grad_angle_deg_at_{f}": v for f, v in data["grad_angle_deg_by_fraction"].items()})
             if rule["implied"]:
                 flat["implied_grid_points"] = data["implied"]["grid_points"]
             rows.append(flat)
