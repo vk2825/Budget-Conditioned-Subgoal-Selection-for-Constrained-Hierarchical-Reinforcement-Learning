@@ -16,6 +16,17 @@ checkpoints/
 *.pth
 *.ckpt
 
+# Auswertungen von Sweeps und Folgeexperimenten (Standardordner results/ der Skripte);
+# die versionierten Pilot- und Validierungsdateien dort bleiben erfasst
+results/sweep_*.csv
+results/rq3_*
+results/curves_*
+results/budget_probe_*
+results/chrl_*.json
+results/hiro_baseline_*.json
+results/k_probe.json
+results/overshoot_pilot.json
+
 # LaTeX-Hilfsdateien
 *.aux
 *.log
