@@ -10,7 +10,9 @@ Das Kriterium kommt nach der Regel nur aus `summary.json` und `hiro_config.json`
 deterministisch bewertet (`eval_summary.json` und `eval_episodes.csv` von `chrl.eval.run`, passend zu `model.pt`, Schrittzahl,
 Budget und Tabelle), stehen `eval_return` und `eval_overshoot` (mittleres max(0, Kosten - Budget) je Episode, wie in der
 Gültigkeitsbedingung des Hauptlaufs) als beschreibende Spalten im Ergebnis; fehlt die Bewertung oder passt sie nicht, sind sie
-null und `eval_notes` nennt bei einer unpassenden Bewertung den Grund. Läufe mit mehr Trainingsschritten als `steps` zählen
+null und `eval_notes` nennt bei einer unpassenden Bewertung den Grund. Wie in der echten Auswertung muss die Bewertung
+`n_episodes`, `seed_base` und `eval_version` der Analyse-Regel (`--eval-rule`, Standard configs/overshoot_analysis.yaml) sowie
+`episode_len` und `use_budget` des Pilots haben; das Kriterium der Pilot-Regel hängt davon nicht ab. Läufe mit mehr Trainingsschritten als `steps` zählen
 (die Regel sagt "mindestens"), stehen aber in `steps_not_exact` und auf der Konsole.
 """
 import argparse
@@ -25,8 +27,8 @@ import pandas as pd
 import yaml
 
 from chrl.analysis.overshoot import episode_overshoot
-from chrl.analysis.overshoot_pilot import (EVAL_COLUMNS, choose_limit_fraction, run_id, run_problem, runs_dir_name,
-                                           steps_not_exact, validate_rule)
+from chrl.analysis.overshoot_pilot import (EVAL_COLUMNS, choose_limit_fraction, expected_summary, run_id, run_problem,
+                                           runs_dir_name, steps_not_exact, validate_rule)
 from chrl.analysis.sweep_tables import csv_fingerprint
 
 REPO = Path(__file__).resolve().parents[1]
@@ -44,10 +46,12 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def read_evaluation(run_dir: Path, summary: dict, budget: float) -> tuple[dict | None, str | None]:
+def read_evaluation(run_dir: Path, summary: dict, budget: float, wanted: dict) -> tuple[dict | None, str | None]:
     """(Werte, Grund) der deterministischen Bewertung eines gültigen Laufs.
 
-    Keine Bewertung (`eval_summary.json` fehlt): `(None, None)`. Eine Bewertung, die nicht zum Lauf gehört (anderer SHA-256 von
+    `wanted` sind die Angaben, die eine Bewertung haben muss, damit sie wie in der echten Auswertung zählt (`evaluation_spec`:
+    `n_episodes`, `seed_base`, `eval_version` der Analyse-Regel, `episode_len` und `use_budget` des Pilots). Keine Bewertung
+    (`eval_summary.json` fehlt): `(None, None)`. Eine Bewertung, die nicht dazu oder nicht zum Lauf gehört (anderer SHA-256 von
     `model.pt`, andere Schrittzahl, anderes Budget, Tabelle mit anderer Zeilenzahl oder anderem SHA-256) oder nicht lesbar ist:
     `(None, Grund)`. Sonst `({"eval_return": ..., "eval_overshoot": ...}, None)`.
     """
@@ -57,9 +61,12 @@ def read_evaluation(run_dir: Path, summary: dict, budget: float) -> tuple[dict |
     content = _read_json(path)
     if not isinstance(content, dict):
         return None, f"{EVAL_SUMMARY} nicht lesbar"
-    keys = ("mean_return", "model_sha256", "model_total_steps", "budget", "episodes_rows", "episodes_sha256")
+    keys = ("mean_return", "model_sha256", "model_total_steps", "budget", "episodes_rows", "episodes_sha256", *wanted)
     if missing := [key for key in keys if key not in content]:
         return None, f"{EVAL_SUMMARY} nennt {', '.join(missing)} nicht"
+    for key, value in wanted.items():
+        if content[key] != value or type(content[key]) is not type(value):
+            return None, f"{key} {content[key]!r} statt {value!r} (nicht die Bewertung der Analyse-Regel)"
     try:
         model_sha = hashlib.sha256((run_dir / "model.pt").read_bytes()).hexdigest()
         rows, sha = csv_fingerprint((run_dir / EVAL_EPISODES).read_bytes())
@@ -82,9 +89,19 @@ def read_evaluation(run_dir: Path, summary: dict, budget: float) -> tuple[dict |
     return {"eval_return": float(content["mean_return"]), "eval_overshoot": overshoot}, None
 
 
-def load_runs(runs_root: Path, rule: dict) -> tuple[pd.DataFrame, list[dict], list[dict], list[dict]]:
+def evaluation_spec(rule: dict, eval_rule: dict) -> dict:
+    """Angaben einer passenden deterministischen Bewertung: `n_episodes`, `seed_base` und `eval_version` aus der Analyse-Regel
+    des Hauptlaufs (configs/overshoot_analysis.yaml), `episode_len` und `use_budget` aus der Pilot-Regel."""
+    missing = [key for key in ("n_episodes", "seed_base", "eval_version") if key not in eval_rule]
+    if missing:
+        raise ValueError(f"Die Analyse-Regel nennt {', '.join(missing)} nicht")
+    return {"n_episodes": eval_rule["n_episodes"], "seed_base": eval_rule["seed_base"], "eval_version": eval_rule["eval_version"],
+            "episode_len": rule["episode_len"], "use_budget": expected_summary(rule)["use_budget"]}
+
+
+def load_runs(runs_root: Path, rule: dict, wanted: dict) -> tuple[pd.DataFrame, list[dict], list[dict], list[dict]]:
     """Gültige Läufe als Tabelle, alle Probleme (fehlend, unbrauchbar, passt nicht zum Kandidaten), die gültigen Läufe mit mehr
-    Schritten als `steps` und die unpassenden deterministischen Bewertungen, je als Liste."""
+    Schritten als `steps` und die unpassenden deterministischen Bewertungen, je als Liste. `wanted` siehe `read_evaluation`."""
     rows, problems, not_exact, eval_notes = [], [], [], []
     for frac in rule["fractions"]:
         runs_dir = runs_root / runs_dir_name(frac, rule)
@@ -100,7 +117,7 @@ def load_runs(runs_root: Path, rule: dict) -> tuple[pd.DataFrame, list[dict], li
                 continue
             if steps_not_exact(summary, rule):
                 not_exact.append({"frac": frac, "seed": seed, "run": str(run_dir), "total_steps": summary["total_steps"]})
-            evaluation, note = read_evaluation(run_dir, summary, rule["budget"])
+            evaluation, note = read_evaluation(run_dir, summary, rule["budget"], wanted)
             if note is not None:
                 eval_notes.append({"frac": frac, "seed": seed, "run": str(run_dir), "reason": note})
             rows.append({"frac": frac, "seed": seed, "final_return": float(summary["final_return"]),
@@ -122,7 +139,8 @@ def _json_safe(value):
 def evaluate(args: argparse.Namespace) -> int:
     rule = yaml.safe_load(args.rule.read_text(encoding="utf-8"))
     validate_rule(rule)
-    runs, problems, not_exact, eval_notes = load_runs(args.runs_root, rule)
+    wanted = evaluation_spec(rule, yaml.safe_load(args.eval_rule.read_text(encoding="utf-8")))
+    runs, problems, not_exact, eval_notes = load_runs(args.runs_root, rule, wanted)
     result = choose_limit_fraction(runs, rule)
     result.update(rule=rule, runs=runs.to_dict("records"), problems=problems, steps_not_exact=not_exact,
                   eval_notes=eval_notes, runs_root=str(args.runs_root))
@@ -158,6 +176,8 @@ def main() -> None:
     p.add_argument("--runs-root", type=Path, default=REPO / "runs", help="enthält je Kandidat f den Ordner <runs_prefix><Prozent>/")
     p.add_argument("--rule", type=Path, default=REPO / "configs" / "overshoot_pilot_rule.yaml")
     p.add_argument("--out", type=Path, default=REPO / "results" / "overshoot_pilot.json")
+    p.add_argument("--eval-rule", type=Path, default=REPO / "configs" / "overshoot_analysis.yaml",
+                   help="Analyse-Regel, deren n_episodes, seed_base und eval_version eine beschreibende Bewertung haben muss")
     args = p.parse_args()
     args.out.unlink(missing_ok=True)  # ein altes Ergebnis darf nach einem Abbruch nicht gültig aussehen
     try:

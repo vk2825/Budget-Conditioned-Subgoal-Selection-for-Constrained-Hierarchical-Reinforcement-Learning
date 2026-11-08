@@ -298,7 +298,8 @@ def _write_eval(root: Path, frac, seed, costs, ret=4.0, model_total_steps=1_000_
     (run / "eval_episodes.csv").write_bytes(data)
     content = {"mean_return": ret, "mean_cost": sum(costs) / len(costs), "budget": 25.0, "model_total_steps": model_total_steps,
                "model_sha256": hashlib.sha256(model).hexdigest(), "episodes_rows": len(costs),
-               "episodes_sha256": hashlib.sha256(data).hexdigest(), **(tamper or {})}
+               "episodes_sha256": hashlib.sha256(data).hexdigest(), "n_episodes": 100, "seed_base": 1_000_000,
+               "eval_version": 1, "episode_len": 1000, "use_budget": False, **(tamper or {})}
     (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
 
 
@@ -326,6 +327,11 @@ def test_the_deterministic_evaluation_is_an_extra_column_and_does_not_change_the
     {"tamper": {"episodes_rows": 5}},             # Tabelle passt nicht zur Zusammenfassung
     {"tamper": {"episodes_sha256": "anders"}},
     {"tamper": {"budget": 10.0}},
+    {"tamper": {"n_episodes": 3}},                # Kurzbewertung, nicht die der Analyse-Regel (100 Episoden)
+    {"tamper": {"seed_base": 7}},
+    {"tamper": {"eval_version": 0}},
+    {"tamper": {"episode_len": 500}},
+    {"tamper": {"use_budget": True}},
 ])
 def test_an_evaluation_that_does_not_belong_to_the_run_is_left_out_with_a_note(tmp_path, kwargs):
     _write_complete(tmp_path)
@@ -336,6 +342,30 @@ def test_an_evaluation_that_does_not_belong_to_the_run_is_left_out_with_a_note(t
     assert result["per_frac"]["0.2"]["eval_n"] == 2
     assert [(n["frac"], n["seed"]) for n in result["eval_notes"] if n["frac"] == 0.2] == [(0.2, 301)]
     assert next(r for r in result["runs"] if (r["frac"], r["seed"]) == (0.2, 301))["eval_overshoot"] is None
+
+
+@pytest.mark.parametrize("damage", ["kaputte_zusammenfassung", "kein_objekt", "schluessel_fehlt", "tabelle_fehlt", "kein_modell"])
+def test_an_unreadable_or_incomplete_evaluation_is_left_out_with_a_note_not_a_crash(tmp_path, damage):
+    _write_complete(tmp_path)
+    for seed in RULE["seeds"]:
+        _write_eval(tmp_path, 0.2, seed, [30.0, 30.0])
+    run = tmp_path / runs_dir_name(0.2, RULE) / "hiro_baseline_B25_T1000_s301"
+    if damage == "kaputte_zusammenfassung":
+        (run / "eval_summary.json").write_text("{kaputt", encoding="utf-8")
+    elif damage == "kein_objekt":
+        (run / "eval_summary.json").write_text("[1, 2]", encoding="utf-8")
+    elif damage == "schluessel_fehlt":
+        content = json.loads((run / "eval_summary.json").read_text(encoding="utf-8"))
+        del content["seed_base"]
+        (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
+    elif damage == "tabelle_fehlt":
+        (run / "eval_episodes.csv").unlink()
+    else:
+        (run / "model.pt").unlink()
+    process, result = _evaluate(tmp_path)
+    assert process.returncode == 0 and "Traceback" not in process.stderr, process.stdout + process.stderr
+    assert result["chosen"] == 0.2 and result["per_frac"]["0.2"]["eval_n"] == 2
+    assert [(n["frac"], n["seed"]) for n in result["eval_notes"]] == [(0.2, 301)]
 
 
 def test_script_aborts_with_exit_code_two_on_an_inconsistent_rule(tmp_path):
