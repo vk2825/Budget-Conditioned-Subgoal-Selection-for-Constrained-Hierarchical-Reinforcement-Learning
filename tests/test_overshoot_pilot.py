@@ -49,6 +49,7 @@ def test_chooses_smallest_admissible():
     assert result["per_frac"][0.2] == {**result["per_frac"][0.2], "n_ok": 3, "mean_return": 5.0, "admissible": True}
     assert result["per_frac"][0.4]["admissible"] is True
     assert result["final"] is True and result["incomplete"] == []
+    assert result["provisional_chosen"] is None  # endgültig: nur chosen
 
 
 def test_none_admissible_returns_none():
@@ -69,14 +70,15 @@ def test_return_below_min_not_admissible():
 
 def test_mean_return_exactly_at_min_return_is_admissible():
     runs = _runs(0.1, [2.0, 3.0, 4.0], [0.5, 0.5, 0.5])
-    assert choose_limit_fraction(runs, RULE)["chosen"] == 0.1
+    assert choose_limit_fraction(runs, RULE)["provisional_chosen"] == 0.1  # nur f=0,1 vorhanden: vorläufig
 
 
 def test_mean_return_counts_all_valid_seeds_including_one_outside_the_limit():
     # Seed 302 hält die Grenze nicht ein, zählt aber im Mittel (3,0 + 3,0 + 3,0 = 3,0)
     runs = _runs(0.1, [3.0, 3.0, 3.0], [1.0, 2.0, 99.0])
     result = choose_limit_fraction(runs, RULE)
-    assert result["chosen"] == 0.1 and result["per_frac"][0.1]["n_ok"] == 2 and result["per_frac"][0.1]["mean_return"] == 3.0
+    assert result["provisional_chosen"] == 0.1 and result["per_frac"][0.1]["n_ok"] == 2
+    assert result["per_frac"][0.1]["mean_return"] == 3.0
 
 
 @pytest.mark.parametrize("frac", [0.1, 0.2, 0.4])
@@ -84,7 +86,7 @@ def test_overshoot_exactly_at_the_limit_counts_as_within(frac):
     boundary = _limit(frac)
     runs = _runs(frac, [5.0, 5.0, 5.0], [boundary, boundary, boundary * 1.01])
     result = choose_limit_fraction(runs, RULE)
-    assert result["per_frac"][frac]["n_ok"] == 2 and result["chosen"] == frac
+    assert result["per_frac"][frac]["n_ok"] == 2 and result["provisional_chosen"] == frac
 
 
 def test_the_boundary_value_written_as_a_literal_is_within_despite_float_noise():
@@ -96,14 +98,15 @@ def test_the_boundary_value_written_as_a_literal_is_within_despite_float_noise()
 def test_two_of_three_seeds_are_enough_but_one_is_not():
     two = _runs(0.1, [5.0] * 3, [1.0, 2.0, 50.0])
     one = _runs(0.1, [5.0] * 3, [1.0, 50.0, 60.0])
-    assert choose_limit_fraction(two, RULE)["chosen"] == 0.1
-    assert choose_limit_fraction(one, RULE)["chosen"] is None
+    assert choose_limit_fraction(two, RULE)["provisional_chosen"] == 0.1
+    assert choose_limit_fraction(one, RULE)["provisional_chosen"] is None
 
 
 def test_a_fraction_with_missing_seeds_is_not_admissible_and_the_result_is_provisional():
     runs = _all(_runs(0.1, [5.0, 5.0], [1.0, 1.0], seeds=(300, 301)), _runs(0.2, [5.0] * 3, [1.0] * 3))
     result = choose_limit_fraction(runs, RULE)
-    assert result["chosen"] == 0.2 and result["final"] is False
+    # 0,1 könnte nach den fehlenden Läufen noch zulässig werden: keine Wahl, 0,2 nur als vorläufiger Stand
+    assert result["chosen"] is None and result["provisional_chosen"] == 0.2 and result["final"] is False
     assert result["incomplete"] == [0.1, 0.4]  # 0,4 hat gar keine Läufe
     assert math.isnan(result["per_frac"][0.4]["mean_return"]) and result["per_frac"][0.4]["n_ok"] == 0
 
@@ -212,8 +215,9 @@ def test_missing_runs_exit_code_2(tmp_path):
     _write_runs(tmp_path, 0.2, [5.0] * 3, [1.0] * 3, skip=(302,))
     process, result = _evaluate(tmp_path)  # 0,4 fehlt ganz, bei 0,2 fehlt ein Seed
     assert process.returncode == 2, process.stdout + process.stderr
-    assert result["final"] is False and result["incomplete"] == [0.2, 0.4] and result["chosen"] == 0.1
-    assert "VORLÄUFIG" in process.stdout
+    assert result["final"] is False and result["incomplete"] == [0.2, 0.4]
+    assert result["chosen"] is None and result["provisional_chosen"] == 0.1
+    assert "VORLÄUFIG" in process.stdout and "Gewählt:" not in process.stdout
 
 
 def test_script_without_admissible_fraction_exits_with_one_and_a_clear_message(tmp_path):
@@ -238,7 +242,8 @@ def test_a_run_that_does_not_belong_to_the_candidate_makes_the_result_provisiona
     _write_runs(tmp_path, 0.4, [5.0] * 3, [1.0] * 3)
     process, result = _evaluate(tmp_path)
     assert process.returncode == 2, process.stdout + process.stderr
-    assert result["incomplete"] == [0.1] and result["chosen"] == 0.2 and result["final"] is False
+    assert result["incomplete"] == [0.1] and result["chosen"] is None and result["final"] is False
+    assert result["provisional_chosen"] == 0.2
 
 
 def test_a_run_with_the_default_hierarchy_config_k10_is_rejected_with_the_reason(tmp_path):
@@ -258,6 +263,79 @@ def test_a_missing_hiro_config_or_unreadable_summary_is_not_a_crash(tmp_path):
     process, result = _evaluate(tmp_path)
     assert process.returncode == 2 and result["incomplete"] == [0.1, 0.4]
     assert "Traceback" not in process.stderr
+
+
+def test_a_run_with_more_steps_than_the_rule_counts_as_the_rule_says_but_is_reported(tmp_path):
+    # Die Regel nennt "mindestens" (total_steps >= steps); ein längerer Lauf zählt, steht aber im Ergebnis und auf der Konsole
+    _write_complete(tmp_path)
+    _write_runs(tmp_path / "longer", 0.1, [5.0] * 3, [1.0] * 3, steps=1_000_001)
+    for seed in RULE["seeds"]:
+        source = tmp_path / "longer" / "overshoot_pilot_f10" / f"hiro_baseline_B25_T1000_s{seed}" / "summary.json"
+        (tmp_path / "overshoot_pilot_f10" / f"hiro_baseline_B25_T1000_s{seed}" / "summary.json").write_bytes(source.read_bytes())
+    process, result = _evaluate(tmp_path)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert result["chosen"] == 0.1  # zulässig nach der Regel
+    assert [(n["frac"], n["seed"], n["total_steps"]) for n in result["steps_not_exact"]] == [
+        (0.1, seed, 1_000_001) for seed in RULE["seeds"]]
+    assert "1000001" in process.stdout and "genau" in process.stdout
+
+
+def test_runs_with_exactly_the_rule_steps_have_no_step_note(tmp_path):
+    _write_complete(tmp_path)
+    process, result = _evaluate(tmp_path)
+    assert result["steps_not_exact"] == [] and "genau" not in process.stdout
+
+
+# Deterministische Bewertung als zusätzliche, beschreibende Spalte
+
+def _write_eval(root: Path, frac, seed, costs, ret=4.0, model_total_steps=1_000_000, model=b"Modell", tamper=None):
+    """Bewertung wie von chrl.eval.run (eval_summary.json, eval_episodes.csv) neben einem model.pt."""
+    import hashlib
+    run = root / runs_dir_name(frac, RULE) / f"hiro_baseline_B25_T1000_s{seed}"
+    (run / "model.pt").write_bytes(model)
+    lines = ["episode,reset_seed,ret,cost,length,satisfied"] + [f"{i},{i},{ret},{c},1000,{int(c <= 25)}" for i, c in enumerate(costs)]
+    data = ("\r\n".join(lines) + "\r\n").encode("utf-8")
+    (run / "eval_episodes.csv").write_bytes(data)
+    content = {"mean_return": ret, "mean_cost": sum(costs) / len(costs), "budget": 25.0, "model_total_steps": model_total_steps,
+               "model_sha256": hashlib.sha256(model).hexdigest(), "episodes_rows": len(costs),
+               "episodes_sha256": hashlib.sha256(data).hexdigest(), **(tamper or {})}
+    (run / "eval_summary.json").write_text(json.dumps(content), encoding="utf-8")
+
+
+def test_the_deterministic_evaluation_is_an_extra_column_and_does_not_change_the_choice(tmp_path):
+    _write_complete(tmp_path)
+    # f=0,2 ist nach dem Trainingsfenster zulässig; deterministisch überschreitet es die Grenze 7,5 deutlich
+    for seed in RULE["seeds"]:
+        _write_eval(tmp_path, 0.2, seed, [25.0 + 20.0, 25.0 + 10.0])  # Überschreitung 20 und 10, Mittel 15
+    process, result = _evaluate(tmp_path)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert result["chosen"] == 0.2  # das Kriterium der Regel bleibt das Trainingsfenster
+    info = result["per_frac"]["0.2"]
+    assert info["eval_n"] == 3 and info["eval_mean_overshoot"] == pytest.approx(15.0) and info["eval_mean_return"] == 4.0
+    assert info["eval_n_ok"] == 0
+    rows = [r for r in result["runs"] if r["frac"] == 0.2]
+    assert all(r["eval_overshoot"] == pytest.approx(15.0) and r["eval_return"] == 4.0 for r in rows)
+    assert result["per_frac"]["0.1"]["eval_n"] == 0 and result["per_frac"]["0.1"]["eval_mean_overshoot"] is None
+    assert all(r["eval_overshoot"] is None for r in result["runs"] if r["frac"] == 0.1)
+    assert "deterministisch" in process.stdout
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"tamper": {"model_sha256": "anders"}},       # Bewertung eines anderen Modells
+    {"model_total_steps": 999_000},               # Bewertung eines anderen Trainingsstands
+    {"tamper": {"episodes_rows": 5}},             # Tabelle passt nicht zur Zusammenfassung
+    {"tamper": {"episodes_sha256": "anders"}},
+    {"tamper": {"budget": 10.0}},
+])
+def test_an_evaluation_that_does_not_belong_to_the_run_is_left_out_with_a_note(tmp_path, kwargs):
+    _write_complete(tmp_path)
+    for seed in RULE["seeds"]:
+        _write_eval(tmp_path, 0.2, seed, [30.0, 30.0], **(kwargs if seed == 301 else {}))
+    process, result = _evaluate(tmp_path)
+    assert process.returncode == 0 and result["chosen"] == 0.2
+    assert result["per_frac"]["0.2"]["eval_n"] == 2
+    assert [(n["frac"], n["seed"]) for n in result["eval_notes"] if n["frac"] == 0.2] == [(0.2, 301)]
+    assert next(r for r in result["runs"] if (r["frac"], r["seed"]) == (0.2, 301))["eval_overshoot"] is None
 
 
 def test_script_aborts_with_exit_code_two_on_an_inconsistent_rule(tmp_path):

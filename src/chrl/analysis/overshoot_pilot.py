@@ -6,13 +6,20 @@ Das Überschreitungssignal (`cost_signal=overshoot`) lässt nur Kosten über dem
 
 Ein f ist zulässig, wenn alle Läufe gültig sind, mindestens `min_seeds_ok` Seeds `final_overshoot <= tolerance * f * B` haben
 (Gleichheit zählt als eingehalten) und der mittlere `final_return` über alle gültigen Läufe dieses f mindestens `min_return`
-beträgt. Gewählt wird das kleinste zulässige f; ohne zulässiges f gibt es keine Wahl.
+beträgt. Gewählt wird das kleinste zulässige f; ohne zulässiges f gibt es keine Wahl. Die Wahl (`chosen`) gibt es nur, wenn
+alle Kandidaten vollständig sind; solange Läufe fehlen, steht das kleinste bisher zulässige f nur in `provisional_chosen`.
+
+Das Kriterium der Regel ist das Trainingsfenster (`final_overshoot` und `final_return` aus `summary.json`). Liegt für einen Lauf
+eine passende deterministische Bewertung vor (`eval_return`, `eval_overshoot`, siehe `scripts/evaluate_overshoot_pilot.py`),
+steht sie je f zusätzlich in `eval_*`, nur beschreibend: die Gültigkeitsbedingung des Hauptlaufs (configs/overshoot_analysis.yaml)
+misst die deterministische Bewertung, nicht das Trainingsfenster.
 """
 import math
 
 import pandas as pd
 
 _COLUMNS = ("frac", "seed", "final_return", "final_overshoot")
+EVAL_COLUMNS = ("eval_return", "eval_overshoot")  # optional, NaN = keine passende Bewertung
 
 
 def _is_number(value) -> bool:
@@ -85,6 +92,7 @@ def run_problem(summary, hiro_config, frac: float, seed: int, rule: dict) -> str
             return f"{key} ist {summary.get(key)!r}, erwartet {wanted!r}"
     if not _is_number(summary.get("budget")) or not math.isclose(summary["budget"], rule["budget"]):
         return f"budget ist {summary.get('budget')!r}, erwartet {rule['budget']!r}"
+    # Die Regel verlangt "mindestens"; mehr Schritte als `steps` meldet `steps_not_exact`, ohne den Lauf auszuschließen.
     if not _is_number(summary.get("total_steps")) or summary["total_steps"] < rule["steps"]:
         return f"total_steps ist {summary.get('total_steps')!r}, erwartet mindestens {rule['steps']}"
     if not _is_number(summary.get("goal_scale")) or not math.isclose(summary["goal_scale"], rule["goal_scale"], rel_tol=1e-9):
@@ -103,6 +111,12 @@ def run_problem(summary, hiro_config, frac: float, seed: int, rule: dict) -> str
     return None
 
 
+def steps_not_exact(summary: dict, rule: dict) -> bool:
+    """Der (gültige) Lauf hat mehr Trainingsschritte als `steps` der Regel. Er zählt nach der Regel ("mindestens"), die Läufe
+    der Kandidaten wären dann aber nicht gleich lang; das Skript meldet ihn deshalb."""
+    return summary["total_steps"] != rule["steps"]
+
+
 def _within(overshoot: float, limit: float) -> bool:
     return overshoot <= limit or math.isclose(overshoot, limit, rel_tol=1e-9)
 
@@ -115,6 +129,12 @@ def _check_runs(runs: pd.DataFrame, rule: dict) -> pd.DataFrame:
         values = pd.to_numeric(runs[column], errors="coerce")
         if not values.map(math.isfinite).all():
             raise ValueError(f"{column} ist nicht endlich in den Zeilen {runs.index[~values.map(math.isfinite)].tolist()}")
+    for column in EVAL_COLUMNS:  # optional; NaN heißt keine passende Bewertung, ein Text wäre ein Fehler des Aufrufers
+        if column in runs.columns:
+            values = pd.to_numeric(runs[column], errors="coerce")
+            if (values.isna() & runs[column].notna()).any():
+                raise ValueError(f"{column} enthält Werte, die keine Zahl sind")
+            runs = runs.assign(**{column: values.astype(float)})
     candidates = rule["fractions"]
     snapped = []
     for frac in runs["frac"]:
@@ -131,11 +151,25 @@ def _check_runs(runs: pd.DataFrame, rule: dict) -> pd.DataFrame:
     return runs
 
 
+def _describe_eval(part: pd.DataFrame, limit: float) -> dict:
+    """Beschreibende Werte der deterministischen Bewertung je f (nur Läufe mit passender Bewertung, `eval_n` zählt sie):
+    Mittel von Return und Überschreitung und wie viele Läufe deterministisch in der Grenze liegen. Kein Teil des Kriteriums."""
+    info = {"eval_n": 0, "eval_n_ok": 0, "eval_mean_return": math.nan, "eval_mean_overshoot": math.nan}
+    if not set(EVAL_COLUMNS) <= set(part.columns):
+        return info
+    rated = part[part["eval_overshoot"].map(math.isfinite) & part["eval_return"].map(math.isfinite)]
+    if len(rated):
+        info.update(eval_n=len(rated), eval_n_ok=int(sum(_within(float(o), limit) for o in rated["eval_overshoot"])),
+                    eval_mean_return=float(rated["eval_return"].mean()),
+                    eval_mean_overshoot=float(rated["eval_overshoot"].mean()))
+    return info
+
+
 def _describe(frac: float, part: pd.DataFrame, rule: dict) -> dict:
     n_seeds = len(rule["seeds"])
     limit = rule["tolerance"] * frac * rule["budget"]
     info = {"n_runs": len(part), "n_ok": 0, "mean_return": math.nan, "mean_overshoot": math.nan, "limit": limit,
-            "admissible": False, "reason": ""}
+            "admissible": False, "reason": "", **_describe_eval(part, limit)}
     if len(part) < n_seeds:
         info["reason"] = f"unvollständig: {len(part)} von {n_seeds} Läufen gültig"
         if len(part) == 0:
@@ -158,13 +192,18 @@ def choose_limit_fraction(runs: pd.DataFrame, rule: dict) -> dict:
     """Kleinstes zulässiges f nach der Regel wählen.
 
     `runs` hat eine Zeile je gültigem Lauf mit den Spalten `frac, seed, final_return, final_overshoot` (nur gültige Läufe;
-    fehlende oder unbrauchbare Läufe fehlen einfach). Ein f mit weniger Läufen als Seeds ist unvollständig und nicht zulässig,
-    das Ergebnis dann nur vorläufig (`final` False, `incomplete` nennt die f). Ohne zulässiges f ist `chosen` None.
+    fehlende oder unbrauchbare Läufe fehlen einfach), optional `eval_return` und `eval_overshoot` (NaN: keine passende
+    Bewertung; nur beschreibend). Ein f mit weniger Läufen als Seeds ist unvollständig und nicht zulässig, das Ergebnis dann
+    nur vorläufig (`final` False, `incomplete` nennt die f): `chosen` ist dann None, denn ein kleineres, noch unvollständiges
+    f könnte zulässig werden, und das kleinste bisher zulässige f steht nur in `provisional_chosen`. Mit `final` ist
+    `provisional_chosen` None und `chosen` die Wahl (None, wenn kein f zulässig ist).
     """
     validate_rule(rule)
     runs = _check_runs(runs, rule)
     per_frac = {frac: _describe(frac, runs[runs["frac"] == frac], rule) for frac in rule["fractions"]}
     incomplete = [frac for frac, info in per_frac.items() if info["n_runs"] < len(rule["seeds"])]
     admissible = [frac for frac, info in per_frac.items() if info["admissible"]]
-    return {"chosen": min(admissible) if admissible else None, "per_frac": per_frac, "incomplete": incomplete,
-            "final": not incomplete}
+    smallest = min(admissible) if admissible else None
+    final = not incomplete
+    return {"chosen": smallest if final else None, "provisional_chosen": None if final else smallest, "per_frac": per_frac,
+            "incomplete": incomplete, "final": final}
