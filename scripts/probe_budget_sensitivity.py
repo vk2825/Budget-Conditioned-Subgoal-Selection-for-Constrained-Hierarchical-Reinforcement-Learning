@@ -8,7 +8,8 @@ Modell) wird übersprungen, `--force` rechnet neu. Am Ende entstehen aus den Erg
 (run_id und SHA-256 des jetzigen `model.pt`) `budget_probe_runs.csv` (eine Zeile je Lauf) und `budget_probe_cells.csv` (je
 System und Zelle Mittel über die Seeds mit t-Intervall) sowie eine Übersicht auf stdout, die Hauptzelle zuerst. Andere
 JSON-Dateien im `--out-dir` (frühere Aufrufe, Läufe gleichen Namens aus einem anderen Sweep, Läufe, die jetzt fehlschlagen)
-zählen nicht und werden auf stderr genannt; alte Tabellen werden vorher entfernt.
+zählen nicht und werden auf stderr genannt. Die Tabellen werden atomar ersetzt (Temp-Datei, dann `os.replace`); schlägt
+ein Lauf fehl oder bricht das Schreiben ab, entstehen keine neuen Tabellen und vorhandene bleiben unverändert.
 
 Mit dem optionalen Regelschlüssel `critic: true` (`configs/critic_probe_rule.yaml`) wird zusätzlich der Kosten-Critic des
 High-Levels für die tatsächlich gewählte Aktion bei jeder Budget-Eingabe abgefragt; Ergebnis-JSON und beide Tabellen tragen dann
@@ -35,8 +36,9 @@ den Nullvektor), ist er NaN: im JSON `null`, in der CSV ein leeres Feld, bei den
 Ergebnis zählt nur als passend, wenn auch `gradient` und `lambda` übereinstimmen. `critic`, `implied` und `gradient` lassen sich
 in einer Regel kombinieren. Ohne den Schlüssel bleibt die Ausgabe wie bisher.
 
-Exit-Code 0: vollständig. Exit-Code 1: mindestens ein Lauf fehlgeschlagen (die übrigen werden trotzdem berechnet und in die
-Tabellen aufgenommen). Exit-Code 2: Abbruch (Regel oder Argumente unlesbar), es wird nichts geschrieben.
+Exit-Code 0: vollständig. Exit-Code 1: mindestens ein Lauf fehlgeschlagen (die übrigen werden trotzdem berechnet und ihre
+Ergebnis-JSONs geschrieben, Tabellen aber nicht). Exit-Code 2: Abbruch (Regel oder Argumente unlesbar, ein Ergebnis eines Laufs
+dieses Aufrufs fehlt, Schreiben der Tabellen gescheitert), es werden keine Tabellen geschrieben.
 """
 import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
 import argparse
@@ -309,25 +311,38 @@ def main(argv=None, env=None, hazards_fn=get_hazards) -> int:
                  "reused": "übersprungen (passendes Ergebnis vorhanden)",
                  "computed": f"berechnet in {time.perf_counter() - start:.1f} s"}[status]
         print(f"{run_dir.name}: {state}")
-    for name in (RUNS_TABLE, CELLS_TABLE):  # alte Tabellen dürfen nicht stehen bleiben, wenn dieser Aufruf keine schreibt
-        (args.out_dir / name).unlink(missing_ok=True)
+    if failed:
+        # Eine Tabelle mit weniger Läufen als übergeben sähe vollständig aus: keine Tabellen, vorhandene bleiben unverändert
+        print("Tabellen nicht geschrieben (vorhandene stammen aus einem früheren Aufruf), nicht berechnet: "
+              + ", ".join(str(run_dir) for run_dir in failed), file=sys.stderr)
+        return 1
     try:
         runs = _collect(args.out_dir, rule, included) if args.out_dir.exists() else pd.DataFrame()
-    except ValueError as error:
-        print(f"Abbruch: {error}", file=sys.stderr)
-        return 2
-    if runs.empty:
-        print("Keine Ergebnisse für die Tabellen vorhanden.")
-    else:
+        if runs.empty:
+            print("Keine Ergebnisse für die Tabellen vorhanden; vorhandene Tabellen stammen aus einem früheren Aufruf.")
+            return 0
         runs = runs.sort_values(["system", "budget", "episode_len", "seed"]).reset_index(drop=True)
         cells = _cell_table(runs, float(rule["alpha"]), _metrics(rule))
-        runs.to_csv(args.out_dir / RUNS_TABLE, index=False)
-        cells.to_csv(args.out_dir / CELLS_TABLE, index=False)
-        print(_overview(cells, rule.get("main_cell"), _metrics(rule)))
-    if failed:
-        print("Nicht berechnet: " + ", ".join(str(run_dir) for run_dir in failed), file=sys.stderr)
-        return 1
+        _write_tables(args.out_dir, {RUNS_TABLE: runs, CELLS_TABLE: cells})
+    except Exception as error:  # alte Tabellen bleiben, es entsteht keine halbe Menge
+        print(f"Abbruch, Tabellen nicht geschrieben: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+    print(_overview(cells, rule.get("main_cell"), _metrics(rule)))
     return 0
+
+
+def _write_tables(out_dir: Path, tables: dict[str, pd.DataFrame]) -> None:
+    """Alle Tabellen erst in Temp-Dateien schreiben, dann je mit `os.replace` einsetzen. Scheitert das Schreiben, bleiben die
+    alten Tabellen unverändert und die Temp-Dateien werden entfernt."""
+    temps = {name: out_dir / f"{name}.tmp" for name in tables}
+    try:
+        for name, table in tables.items():
+            table.to_csv(temps[name], index=False)
+        for name in tables:
+            os.replace(temps[name], out_dir / name)
+    finally:
+        for temp in temps.values():
+            temp.unlink(missing_ok=True)
 
 
 def cli() -> None:

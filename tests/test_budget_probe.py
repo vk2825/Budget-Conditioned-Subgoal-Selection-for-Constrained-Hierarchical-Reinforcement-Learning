@@ -999,15 +999,21 @@ def test_the_tables_hold_only_the_runs_of_this_call_and_other_results_are_named_
     assert len(pd.read_csv(out / "budget_probe_runs.csv")) == 3
 
 
-def test_an_old_result_of_a_run_that_fails_now_is_not_in_the_tables(tmp_path, script, three_chrl_and_a_baseline, capsys):
+def _tables(out: Path) -> dict:
+    return {name: (out / name).read_bytes() for name in ("budget_probe_runs.csv", "budget_probe_cells.csv")}
+
+
+def test_a_run_that_fails_now_writes_no_tables_and_the_old_ones_stay(tmp_path, script, three_chrl_and_a_baseline, capsys):
     runs, _ = three_chrl_and_a_baseline
     rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
     assert _call(script, *_args(runs, rule, out)) == 0
+    before = _tables(out)
     (runs[0] / "model.pt").unlink()  # Lauf neu gestartet: das alte Ergebnis liegt noch im out-dir
     capsys.readouterr()
     assert _call(script, *_args(runs, rule, out)) == 1
-    assert sorted(pd.read_csv(out / "budget_probe_runs.csv")["run_id"]) == sorted(run.name for run in runs[1:])
-    assert f"{runs[0].name}.json" in capsys.readouterr().err
+    assert _tables(out) == before  # keine Tabelle mit weniger Läufen, die alten bleiben unverändert
+    err = capsys.readouterr().err
+    assert "Tabellen nicht geschrieben" in err and runs[0].name in err
 
 
 def test_collect_counts_a_result_only_with_the_model_of_this_call(tmp_path, script, three_chrl_and_a_baseline, capsys):
@@ -1027,21 +1033,65 @@ def test_collect_counts_a_result_only_with_the_model_of_this_call(tmp_path, scri
         script._collect(out, rule, {runs[0].name: stored[runs[0].name], runs[2].name: "x"})
 
 
-def test_old_tables_are_removed_when_this_call_has_no_result(tmp_path, script, three_chrl_and_a_baseline):
+def test_old_tables_stay_when_this_call_has_no_result_and_this_is_said(tmp_path, script, three_chrl_and_a_baseline, capsys):
     runs, baseline = three_chrl_and_a_baseline
     rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
     assert _call(script, *_args(runs, rule, out)) == 0
+    before = _tables(out)
+    capsys.readouterr()
     assert _call(script, *_args([baseline], rule, out)) == 0  # nur die Baseline, ohne --include-baseline: nichts gerechnet
+    assert _tables(out) == before
+    assert "früheren Aufruf" in capsys.readouterr().out
+
+
+def test_an_abort_while_writing_the_tables_keeps_the_old_ones_and_leaves_no_temporary_file(tmp_path, script,
+                                                                                         three_chrl_and_a_baseline, monkeypatch):
+    runs, _ = three_chrl_and_a_baseline
+    rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
+    assert _call(script, *_args(runs[:2], rule, out)) == 0
+    before = _tables(out)
+    real = pd.DataFrame.to_csv
+    calls = []
+
+    def second_write_fails(self, *args, **kwargs):  # die erste neue Tabelle ist geschrieben, die zweite scheitert
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("Datenträger voll")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", second_write_fails)
+    assert _call(script, *_args(runs, rule, out)) == 2
+    monkeypatch.undo()
+    assert _tables(out) == before and not list(out.glob("*.tmp"))
+
+
+def test_a_vanished_result_of_a_run_of_this_call_is_exit_two_through_main(tmp_path, script, three_chrl_and_a_baseline,
+                                                                          monkeypatch, capsys):
+    runs, _ = three_chrl_and_a_baseline
+    rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
+    real = script.probe_run
+
+    def probe_and_lose(run_dir, *args, **kwargs):
+        result = real(run_dir, *args, **kwargs)
+        if run_dir == runs[1]:
+            (out / f"{runs[1].name}.json").unlink()  # z. B. von einem anderen Prozess entfernt
+        return result
+
+    monkeypatch.setattr(script, "probe_run", probe_and_lose)
+    assert _call(script, *_args(runs, rule, out)) == 2
+    assert runs[1].name in capsys.readouterr().err
     assert not (out / "budget_probe_runs.csv").exists() and not (out / "budget_probe_cells.csv").exists()
 
 
-def test_a_failing_run_gives_exit_one_and_the_other_runs_are_still_computed(tmp_path, script, three_chrl_and_a_baseline, capsys):
+def test_a_failing_run_gives_exit_one_the_other_runs_are_computed_but_no_tables_written(tmp_path, script, three_chrl_and_a_baseline, capsys):
     runs, _ = three_chrl_and_a_baseline
     broken = _run(tmp_path, "chrl_B25_T10_s9", seed=9, model=False)
     rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
     assert _call(script, *_args([broken, *runs], rule, out)) == 1
-    assert len(list(out.glob("*.json"))) == 3 and len(pd.read_csv(out / "budget_probe_runs.csv")) == 3
-    assert "model.pt" in capsys.readouterr().err
+    assert len(list(out.glob("*.json"))) == 3  # die übrigen Läufe sind berechnet
+    assert not (out / "budget_probe_runs.csv").exists() and not (out / "budget_probe_cells.csv").exists()
+    err = capsys.readouterr().err
+    assert "model.pt" in err and "Tabellen nicht geschrieben" in err and broken.name in err
 
 
 def test_a_rule_without_a_listed_reference_fraction_aborts_with_two_and_writes_nothing(tmp_path, three_chrl_and_a_baseline):
@@ -1220,7 +1270,7 @@ def test_a_bad_multiplier_fails_that_run_with_exit_one_and_the_others_are_comput
     broken = _run(tmp_path, "chrl_B25_T10_s9", seed=9, multiplier_mean_last_fifth=lam)
     rule, out = _rule_file(tmp_path / "rule.yaml", implied=IMPLIED), tmp_path / "out"
     assert _call(script, *_args([broken, *runs], rule, out)) == 1
-    assert len(list(out.glob("*.json"))) == 3 and len(pd.read_csv(out / "budget_probe_runs.csv")) == 3
+    assert len(list(out.glob("*.json"))) == 3 and not (out / "budget_probe_runs.csv").exists()  # ein Lauf fehlt: keine Tabelle
     assert "multiplier_mean_last_fifth" in capsys.readouterr().err
 
 
@@ -1391,7 +1441,7 @@ def test_a_bad_multiplier_fails_that_run_under_a_gradient_rule(tmp_path, script,
     broken = _run(tmp_path, "chrl_B25_T10_s9", seed=9, multiplier_mean_last_fifth=lam)
     rule, out = _rule_file(tmp_path / "rule.yaml", gradient=True), tmp_path / "out"
     assert _call(script, *_args([broken, *runs], rule, out)) == 1
-    assert len(list(out.glob("*.json"))) == 3 and len(pd.read_csv(out / "budget_probe_runs.csv")) == 3
+    assert len(list(out.glob("*.json"))) == 3 and not (out / "budget_probe_runs.csv").exists()  # ein Lauf fehlt: keine Tabelle
     assert "multiplier_mean_last_fifth" in capsys.readouterr().err
 
 
