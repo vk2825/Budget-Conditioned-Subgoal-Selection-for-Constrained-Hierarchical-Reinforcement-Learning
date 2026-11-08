@@ -317,6 +317,17 @@ def test_each_comparison_names_the_expected_pairs_of_the_matrix_and_whether_all_
     assert (partial["n_pairs"], partial["n_expected_pairs"], partial["complete"]) == (len(SEEDS) - 1, len(SEEDS), False)
 
 
+def test_a_valid_run_without_a_trend_makes_the_comparison_not_complete(tmp_path):
+    # chrl_s4 ist gültig, verbraucht aber nie Budget: kein Trend (NaN), der Seed fällt aus den Paaren
+    write_sweep(tmp_path / "runs", drains=lambda spec: [0.0] * 12 if spec.run_id == f"chrl_{CELL}_s4" else None)
+    run_script(tmp_path, tmp_path / "runs", tmp_path / "out", "--allow-incomplete")
+    result = json.loads((tmp_path / "out" / "rq3_comparison.json").read_text(encoding="utf-8"))
+    assert result["incomplete_runs"] == []  # kein Lauf ungültig, trotzdem fehlt ein Paar gegenüber der Matrix
+    primary = result["primary"]["result"]
+    assert (primary["n_pairs"], primary["n_expected_pairs"], primary["complete"]) == (len(SEEDS) - 1, len(SEEDS), False)
+    assert primary["n_chrl"] == len(SEEDS) - 1 and primary["n_baseline"] == len(SEEDS)
+
+
 def test_allow_incomplete_turns_exit_one_into_zero_but_keeps_the_listing(tmp_path):
     write_sweep(tmp_path / "runs", skip=(f"chrl_{CELL}_s3",))
     process = run_script(tmp_path, tmp_path / "runs", tmp_path / "out", "--allow-incomplete")
