@@ -4,9 +4,11 @@ Je Lauf (nur mit Budget-Eingabe, die Baseline nur mit `--include-baseline` als K
 Trajektorien der Bewertung gefahren und an jeder High-Level-Entscheidung zusätzlich die Subziele bei den Fraktionen der
 Regel (`configs/budget_sensitivity_rule.yaml`) abgefragt (siehe `chrl.eval.budget_probe`). In die Laufordner wird nichts
 geschrieben: je Lauf entsteht `<out-dir>/<run_id>.json`, ein vorhandenes passendes Ergebnis (gleiche Regelwerte, gleiches
-Modell) wird übersprungen, `--force` rechnet neu. Am Ende entstehen aus allen passenden Ergebnissen im `--out-dir`
-`budget_probe_runs.csv` (eine Zeile je Lauf) und `budget_probe_cells.csv` (je System und Zelle Mittel über die Seeds mit
-t-Intervall) sowie eine Übersicht auf stdout, die Hauptzelle zuerst.
+Modell) wird übersprungen, `--force` rechnet neu. Am Ende entstehen aus den Ergebnissen genau der Läufe dieses Aufrufs
+(run_id und SHA-256 des jetzigen `model.pt`) `budget_probe_runs.csv` (eine Zeile je Lauf) und `budget_probe_cells.csv` (je
+System und Zelle Mittel über die Seeds mit t-Intervall) sowie eine Übersicht auf stdout, die Hauptzelle zuerst. Andere
+JSON-Dateien im `--out-dir` (frühere Aufrufe, Läufe gleichen Namens aus einem anderen Sweep, Läufe, die jetzt fehlschlagen)
+zählen nicht und werden auf stderr genannt; alte Tabellen werden vorher entfernt.
 
 Mit dem optionalen Regelschlüssel `critic: true` (`configs/critic_probe_rule.yaml`) wird zusätzlich der Kosten-Critic des
 High-Levels für die tatsächlich gewählte Aktion bei jeder Budget-Eingabe abgefragt; Ergebnis-JSON und beide Tabellen tragen dann
@@ -149,17 +151,18 @@ def _stored_matches(stored: dict | None, rule: dict, run: dict, implied_lambda: 
     return all(stored.get(key) == value for key, value in expected.items())
 
 
-def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_baseline: bool, env, hazards_fn) -> str:
-    """Einen Lauf behandeln, Rückgabe: `baseline`, `reused` oder `computed`. Eine übergebene Umgebung gehört dem Aufrufer."""
+def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_baseline: bool, env, hazards_fn) -> tuple[str, str]:
+    """Einen Lauf behandeln, Rückgabe: (`baseline`, `reused` oder `computed`; SHA-256 des jetzigen `model.pt`). Eine
+    übergebene Umgebung gehört dem Aufrufer."""
     run = read_run(run_dir)
     if not run["use_budget"] and not include_baseline:
-        return "baseline"
+        return "baseline", run["model_sha256"]
     multiplier = _implied_lambda(run_dir) if rule["implied"] or rule["gradient"] else None
     implied_lambda = multiplier if rule["implied"] else None
     gradient_lambda = multiplier if rule["gradient"] else None
     path = _result_path(out_dir, run_dir)
     if not force and _stored_matches(_read_result(path), rule, run, implied_lambda, gradient_lambda):
-        return "reused"
+        return "reused", run["model_sha256"]
     env_cfg, hiro_cfg = run["env_cfg"], run["hiro_cfg"]
     owns_env = env is None
     if owns_env:
@@ -197,21 +200,30 @@ def probe_run(run_dir: Path, rule: dict, out_dir: Path, force: bool, include_bas
     temp = path.with_suffix(".json.tmp")
     temp.write_text(text, encoding="utf-8")
     os.replace(temp, path)
-    return "computed"
+    return "computed", run["model_sha256"]
 
 
-def _collect(out_dir: Path, rule: dict) -> pd.DataFrame:
-    """Alle Ergebnisse im `out_dir`, die zur Regel passen (andere werden gemeldet und nicht gezählt)."""
-    rows, ignored = [], []
+def _collect(out_dir: Path, rule: dict, included: dict[str, str]) -> pd.DataFrame:
+    """Die Ergebnisse genau der Läufe dieses Aufrufs: `included` ordnet jeder run_id den SHA-256 ihres jetzigen `model.pt` zu.
+
+    Gezählt wird `<run_id>.json` nur, wenn es zur Regel passt und `run_id` und `model_sha256` mit `included` übereinstimmen.
+    Alle anderen JSON-Dateien im `out_dir` (frühere Aufrufe, andere Läufe gleichen Namens, Läufe, die jetzt fehlschlagen)
+    zählen nicht und werden auf stderr genannt. Fehlt für einen Lauf aus `included` ein passendes Ergebnis, ist das ein
+    `ValueError` (der Lauf wurde eben berechnet oder als passend erkannt, eine Lücke wäre ein Fehler im Skript).
+    """
+    rows, ignored, found = [], [], set()
     for path in sorted(out_dir.glob("*.json")):
         data = _read_result(path)
         if data is None or data.get("probe_version") != PROBE_VERSION or "run_id" not in data:
+            ignored.append(path.name)
+        elif path.stem not in included or data["run_id"] != path.stem or data.get("model_sha256") != included[path.stem]:
             ignored.append(path.name)
         elif any(data.get(key) != value for key, value in _rule_values(rule).items()) \
                 or bool(data.get("critic", False)) != rule["critic"] or data.get("implied") != rule["implied"] \
                 or bool(data.get("gradient", False)) != rule["gradient"]:
             ignored.append(path.name)
         else:
+            found.add(path.stem)
             flat = {k: v for k, v in data.items() if k not in ("delta_clear_by_fraction", "implied", "grad_angle_deg_by_fraction")}
             flat.update({f"delta_clear_at_{f}": v for f, v in data["delta_clear_by_fraction"].items()})
             if rule["gradient"]:
@@ -220,7 +232,10 @@ def _collect(out_dir: Path, rule: dict) -> pd.DataFrame:
                 flat["implied_grid_points"] = data["implied"]["grid_points"]
             rows.append(flat)
     if ignored:
-        print("Nicht in den Tabellen (andere Regelwerte, Version oder kein Ergebnis): " + ", ".join(ignored), file=sys.stderr)
+        print("Nicht in den Tabellen (nicht aus diesem Aufruf, anderes Modell, andere Regelwerte, Version oder kein Ergebnis): "
+              + ", ".join(ignored), file=sys.stderr)
+    if missing := sorted(set(included) - found):
+        raise ValueError(f"Kein passendes Ergebnis für Läufe dieses Aufrufs: {', '.join(missing)}")
     return pd.DataFrame(rows)
 
 
@@ -278,21 +293,29 @@ def main(argv=None, env=None, hazards_fn=get_hazards) -> int:
     except (OSError, ValueError, yaml.YAMLError) as error:
         print(f"Abbruch: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
-    failed = []
+    failed, included = [], {}
     for run_dir in args.run_dir:
         start = time.perf_counter()
         try:
-            status = probe_run(run_dir, rule, args.out_dir, args.force, args.include_baseline, env, hazards_fn)
+            status, model_sha256 = probe_run(run_dir, rule, args.out_dir, args.force, args.include_baseline, env, hazards_fn)
         except Exception:
             print(f"FEHLER bei {run_dir}:", file=sys.stderr)
             traceback.print_exc()
             failed.append(run_dir)
             continue
+        if status != "baseline":
+            included[run_dir.name] = model_sha256
         state = {"baseline": "übersprungen (Baseline, use_budget=False; --include-baseline rechnet sie als Kontrolle)",
                  "reused": "übersprungen (passendes Ergebnis vorhanden)",
                  "computed": f"berechnet in {time.perf_counter() - start:.1f} s"}[status]
         print(f"{run_dir.name}: {state}")
-    runs = _collect(args.out_dir, rule) if args.out_dir.exists() else pd.DataFrame()
+    for name in (RUNS_TABLE, CELLS_TABLE):  # alte Tabellen dürfen nicht stehen bleiben, wenn dieser Aufruf keine schreibt
+        (args.out_dir / name).unlink(missing_ok=True)
+    try:
+        runs = _collect(args.out_dir, rule, included) if args.out_dir.exists() else pd.DataFrame()
+    except ValueError as error:
+        print(f"Abbruch: {error}", file=sys.stderr)
+        return 2
     if runs.empty:
         print("Keine Ergebnisse für die Tabellen vorhanden.")
     else:

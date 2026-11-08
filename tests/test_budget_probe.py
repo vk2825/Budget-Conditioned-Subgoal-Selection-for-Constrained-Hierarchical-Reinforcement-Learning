@@ -983,13 +983,56 @@ def test_script_skips_matching_results_and_recomputes_on_change_or_force(tmp_pat
     assert _call(script, *_args(runs[:1], rule, out)) == 0 and len(calls) == 4
 
 
-def test_script_builds_the_tables_from_all_results_in_the_out_dir_even_for_a_partial_call(tmp_path, script, three_chrl_and_a_baseline):
+def test_the_tables_hold_only_the_runs_of_this_call_and_other_results_are_named_on_stderr(tmp_path, script,
+                                                                                        three_chrl_and_a_baseline, capsys):
     runs, _ = three_chrl_and_a_baseline
     rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
     assert _call(script, *_args(runs[:2], rule, out)) == 0
+    capsys.readouterr()
     assert _call(script, *_args(runs[2:], rule, out)) == 0
+    table = pd.read_csv(out / "budget_probe_runs.csv")
+    assert table["run_id"].tolist() == [runs[2].name]  # die Ergebnisse des ersten Aufrufs zählen nicht mit
+    assert pd.read_csv(out / "budget_probe_cells.csv").loc[0, "n_runs"] == 1
+    err = capsys.readouterr().err
+    assert f"{runs[0].name}.json" in err and f"{runs[1].name}.json" in err and "nicht aus diesem Aufruf" in err
+    assert _call(script, *_args(runs, rule, out)) == 0  # alle drei übergeben: alle drei in den Tabellen
     assert len(pd.read_csv(out / "budget_probe_runs.csv")) == 3
-    assert pd.read_csv(out / "budget_probe_cells.csv").loc[0, "n_runs"] == 3
+
+
+def test_an_old_result_of_a_run_that_fails_now_is_not_in_the_tables(tmp_path, script, three_chrl_and_a_baseline, capsys):
+    runs, _ = three_chrl_and_a_baseline
+    rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
+    assert _call(script, *_args(runs, rule, out)) == 0
+    (runs[0] / "model.pt").unlink()  # Lauf neu gestartet: das alte Ergebnis liegt noch im out-dir
+    capsys.readouterr()
+    assert _call(script, *_args(runs, rule, out)) == 1
+    assert sorted(pd.read_csv(out / "budget_probe_runs.csv")["run_id"]) == sorted(run.name for run in runs[1:])
+    assert f"{runs[0].name}.json" in capsys.readouterr().err
+
+
+def test_collect_counts_a_result_only_with_the_model_of_this_call(tmp_path, script, three_chrl_and_a_baseline, capsys):
+    runs, _ = three_chrl_and_a_baseline
+    rule_path, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
+    assert _call(script, *_args(runs[:2], rule_path, out)) == 0
+    stored = {run.name: json.loads((out / f"{run.name}.json").read_text(encoding="utf-8"))["model_sha256"] for run in runs[:2]}
+    rule = script.load_rule(rule_path)
+    capsys.readouterr()
+    table = script._collect(out, rule, {runs[0].name: stored[runs[0].name]})
+    assert table["run_id"].tolist() == [runs[0].name]
+    assert f"{runs[1].name}.json" in capsys.readouterr().err  # nicht aus diesem Aufruf
+    # ein Lauf dieses Aufrufs, dessen Ergebnis zu einem anderen Modell gehört oder fehlt: Fehler, keine stille Lücke
+    with pytest.raises(ValueError, match=runs[1].name):
+        script._collect(out, rule, {runs[0].name: stored[runs[0].name], runs[1].name: "anderes Modell"})
+    with pytest.raises(ValueError, match=runs[2].name):
+        script._collect(out, rule, {runs[0].name: stored[runs[0].name], runs[2].name: "x"})
+
+
+def test_old_tables_are_removed_when_this_call_has_no_result(tmp_path, script, three_chrl_and_a_baseline):
+    runs, baseline = three_chrl_and_a_baseline
+    rule, out = _rule_file(tmp_path / "rule.yaml"), tmp_path / "out"
+    assert _call(script, *_args(runs, rule, out)) == 0
+    assert _call(script, *_args([baseline], rule, out)) == 0  # nur die Baseline, ohne --include-baseline: nichts gerechnet
+    assert not (out / "budget_probe_runs.csv").exists() and not (out / "budget_probe_cells.csv").exists()
 
 
 def test_a_failing_run_gives_exit_one_and_the_other_runs_are_still_computed(tmp_path, script, three_chrl_and_a_baseline, capsys):
