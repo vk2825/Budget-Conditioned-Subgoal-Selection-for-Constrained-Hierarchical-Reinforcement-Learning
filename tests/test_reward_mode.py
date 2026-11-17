@@ -2,6 +2,7 @@ import csv
 import dataclasses
 import hashlib
 import io
+import os
 from pathlib import Path
 
 import numpy as np
@@ -124,16 +125,21 @@ def test_plain_progress_has_no_gated_column(tmp_path):
 
 # --- Bitgleichheit des Standardlaufs ------------------------------------------------------------------------------------
 
-def _progress_fingerprint(path: Path) -> str:
-    """sha256 der progress.csv ohne die Wanduhr-Spalte Time/Total (Spaltennamen, Reihenfolge und Werte als Text)."""
+def _progress_text(path: Path, drop_columns=("Time/Total",)) -> str:
+    """progress.csv ohne die genannten Spalten (Wanduhr), Spaltennamen, Reihenfolge und Werte als Text."""
     with open(path, newline="", encoding="utf-8") as handle:
         rows = list(csv.reader(handle))
-    drop = rows[0].index("Time/Total")
+    drop = {rows[0].index(name) for name in drop_columns if name in rows[0]}
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     for row in rows:
-        writer.writerow(row[:drop] + row[drop + 1:])
-    return hashlib.sha256(out.getvalue().encode("utf-8")).hexdigest()
+        writer.writerow([value for index, value in enumerate(row) if index not in drop])
+    return out.getvalue()
+
+
+def _progress_fingerprint(path: Path) -> str:
+    """sha256 der progress.csv ohne die Wanduhr-Spalte Time/Total."""
+    return hashlib.sha256(_progress_text(path).encode("utf-8")).hexdigest()
 
 
 def _update_state(digest, value) -> None:
@@ -169,18 +175,23 @@ def _buffers_fingerprint(*buffers) -> str:
     return digest.hexdigest()
 
 
+def _short_run_fingerprints(sub: Path, use_budget: bool, budget: float):
+    """Kurzer Lauf (Kosten 0.15 je Schritt, aktionsabhängige Belohnung, Seed 3) als (progress, Modell, Puffer)-Hashes."""
+    _, _, low, high = _run(sub, FakeHiroEnv(cost=0.15, action_reward=True), steps=100, budget=budget,
+                           use_budget=use_budget, seed=3)
+    return (_progress_fingerprint(sub / "progress.csv"), _model_fingerprint(sub / "model.pt"),
+            _buffers_fingerprint(low, high))
+
+
 def plain_fingerprints(run_dir: Path) -> tuple[str, str, str]:
     """Kurzer Standardlauf (CHRL und Baseline, Kosten über dem Budget, aktionsabhängige Belohnung)."""
-    hashes = []
-    for use_budget in (True, False):
-        sub = run_dir / str(use_budget)
-        _, _, low, high = _run(sub, FakeHiroEnv(cost=0.15, action_reward=True), steps=100, budget=1.0,
-                               use_budget=use_budget, seed=3)
-        hashes.append((_progress_fingerprint(sub / "progress.csv"), _model_fingerprint(sub / "model.pt"),
-                       _buffers_fingerprint(low, high)))
+    hashes = [_short_run_fingerprints(run_dir / str(use_budget), use_budget, 1.0) for use_budget in (True, False)]
     return tuple(hashlib.sha256("".join(parts).encode()).hexdigest() for parts in zip(*hashes))
 
 
+@pytest.mark.skipif(not os.environ.get("CHRL_BITWISE_REF"),
+                    reason="Hashes hängen an der Gleitkomma-Rechnung des Rechners, auf dem sie ermittelt wurden (Stand 7dc2743); "
+                           "nur zum Vergleich mit dem Vorgänger-Commit auf diesem Rechner, mit CHRL_BITWISE_REF=1 einschalten")
 def test_train_hiro_plain_is_bitwise_unchanged(tmp_path):
     progress, model, buffers = plain_fingerprints(tmp_path)
     assert progress == PLAIN_PROGRESS_SHA
@@ -188,3 +199,52 @@ def test_train_hiro_plain_is_bitwise_unchanged(tmp_path):
     assert buffers == PLAIN_BUFFERS_SHA
     columns = pd.read_csv(tmp_path / "True" / "progress.csv").columns
     assert "Metrics/EpRetGated" not in columns and "Metrics/EpOvershoot" not in columns
+
+
+@pytest.mark.parametrize("use_budget", [True, False])
+def test_gated_with_unreachable_budget_matches_plain_run(tmp_path, use_budget):
+    # Rechnerunabhängig: dieselbe Maschine, derselbe Aufbau, nur reward_mode verschieden. Das Gate schließt nie
+    # (Budget 1e9), also darf der gated-Pfad weder Zufallszahlen noch Multiplikator, Gewichte oder Puffer berühren.
+    big = 1e9
+    plain_dir, gated_dir = tmp_path / "plain", tmp_path / "gated"
+    _, _, plain_low, plain_high = _run(plain_dir, FakeHiroEnv(cost=0.15, action_reward=True), steps=100, budget=big,
+                                       use_budget=use_budget, seed=3)
+    _, gated_rows, gated_low, gated_high = _run(gated_dir, FakeHiroEnv(cost=0.15, action_reward=True), steps=100,
+                                                budget=big, use_budget=use_budget, seed=3, hiro=_gated())
+    assert "Metrics/EpRetGated" in gated_rows.columns
+    assert gated_rows["Metrics/EpRetGated"].iloc[-1] == pytest.approx(gated_rows["Metrics/EpRet"].iloc[-1])
+    drop = ("Time/Total", "Metrics/EpRetGated")
+    assert _progress_text(plain_dir / "progress.csv", drop) == _progress_text(gated_dir / "progress.csv", drop)
+    for plain_buffer, gated_buffer in ((plain_low, gated_low), (plain_high, gated_high)):
+        assert len(plain_buffer) == len(gated_buffer) > 0
+        for name in plain_buffer._data:
+            assert np.array_equal(plain_buffer._data[name][: len(plain_buffer)], gated_buffer._data[name][: len(gated_buffer)])
+    assert _model_fingerprint(plain_dir / "model.pt") == _model_fingerprint(gated_dir / "model.pt")
+
+
+def test_gated_with_overshoot_signal_writes_both_columns(tmp_path):
+    hiro = _gated(cost_signal="overshoot", overshoot_limit_frac=0.2)
+    _, rows, _, _ = _run(tmp_path, FakeHiroEnv(cost=1.0, reward=1.0), steps=100, budget=1.0, hiro=hiro)
+    assert {"Metrics/EpOvershoot", "Metrics/EpRetGated"} <= set(rows.columns)
+    after_first = rows.iloc[1:]  # die erste Zeile kann vor der ersten abgeschlossenen Episode stehen
+    assert not after_first[["Metrics/EpRetGated", "Metrics/EpOvershoot", "Metrics/EpCost"]].isna().any().any()
+    finite = rows[["Metrics/EpOvershoot", "Metrics/EpCost"]].dropna()
+    assert len(finite) > 0 and (finite["Metrics/EpOvershoot"] <= finite["Metrics/EpCost"] + 1e-9).all()
+
+
+def test_gated_baseline_without_budget_input_zeroes_the_reward_after_exhaustion(tmp_path):
+    # Baseline (use_budget=False) bekommt das Budget nicht als Eingabe, das Gate nutzt trotzdem das echte Restbudget.
+    _, rows, _, plain_high = _run(tmp_path / "plain", FakeHiroEnv(cost=1.0, reward=1.0), steps=100, budget=1.0, use_budget=False)
+    _, gated_rows, _, gated_high = _run(tmp_path / "gated", FakeHiroEnv(cost=1.0, reward=1.0), steps=100, budget=1.0,
+                                        use_budget=False, hiro=_gated())
+    assert "Metrics/EpRetGated" in gated_rows.columns and "Metrics/EpRetGated" not in rows.columns
+    assert gated_rows["Metrics/EpRetGated"].iloc[-1] == pytest.approx(1.0)
+    assert set(plain_high.sample(500)["reward"].tolist()) == {5.0}
+    assert set(gated_high.sample(500)["reward"].tolist()) == {1.0, 0.0}
+    # Zufallsphase (Aktionen unabhängig vom Gate): gleiche Ziele wie im plain-Lauf
+    kwargs = dict(steps=20, start_learning_steps=100, allow_unconstrained=True, budget=1.0, use_budget=False)
+    _, _, _, plain_rand = _run(tmp_path / "plain_rand", FakeHiroEnv(cost=1.0, reward=1.0), **kwargs)
+    _, _, _, gated_rand = _run(tmp_path / "gated_rand", FakeHiroEnv(cost=1.0, reward=1.0), hiro=_gated(), **kwargs)
+    assert len(plain_rand) == len(gated_rand) > 0
+    assert np.array_equal(plain_rand._data["act"][: len(plain_rand)], gated_rand._data["act"][: len(gated_rand)])
+    assert set(gated_rand.sample(200)["reward"].tolist()) == {1.0, 0.0}

@@ -40,6 +40,9 @@ def main() -> None:
     steps = {system: steps_for(matrix, system, args.steps) for system in matrix["systems"]}
     agent_cfg = load_agent_config(args.agent_config, parse_overrides(args.set))  # prüft die Werte vor dem Start
     hiro_cfg = None
+    if args.hiro_set and not _HIERARCHICAL & set(matrix["systems"]):
+        sys.exit(f"--hiro-set ist gesetzt, aber die Matrix {args.config} enthält kein hierarchisches System "
+                 f"({', '.join(sorted(_HIERARCHICAL))}); die Einstellung hätte keine Wirkung.")
     if _HIERARCHICAL & set(matrix["systems"]):
         if not args.hiro_config.exists():
             sys.exit(f"Hierarchische Systeme in der Matrix, aber {args.hiro_config} fehlt.")

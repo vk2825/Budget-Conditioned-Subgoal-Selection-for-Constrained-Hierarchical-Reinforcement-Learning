@@ -134,7 +134,7 @@ def test_matrices_of_the_own_pipeline_only_name_systems_the_launcher_knows(name)
         command_for_system(run, Path("runs/x"), 1, REPO)  # unbekanntes System -> ValueError
 
 
-def _dry_run(tmp_path, matrix_text, hiro_text=None):
+def _dry_run(tmp_path, matrix_text, hiro_text=None, extra_args=()):
     matrix = tmp_path / "matrix.yaml"
     matrix.write_text(matrix_text, encoding="utf-8")
     command = [sys.executable, str(REPO / "scripts" / "run_sweep.py"), "--config", str(matrix),
@@ -143,6 +143,7 @@ def _dry_run(tmp_path, matrix_text, hiro_text=None):
         hiro = tmp_path / "hiro.yaml"
         hiro.write_text(hiro_text, encoding="utf-8")
         command += ["--hiro-config", str(hiro)]
+    command += list(extra_args)
     return subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                           env={**os.environ, "PYTHONUTF8": "1"})
 
@@ -200,3 +201,18 @@ def test_dry_run_of_the_committed_sweep_lists_200_runs_with_both_systems_of_seed
     assert {words[words.index("--seed") + 1] for words in first_ten} == {"0"}
     assert [("--use-budget" in words) for words in first_ten] == [False, True] * 5  # Baseline vor CHRL in jeder Zelle
     assert {words[words.index("--seed") + 1] for words in (line.split() for line in lines[10:20])} == {"1"}
+
+
+def test_hiro_set_with_only_flat_systems_is_refused(tmp_path):
+    flat_only = "systems: [sac_flat]\ncells:\n  - {budget: 25, episode_len: 1000}\nseeds: [0]\n"
+    assert _dry_run(tmp_path, flat_only).returncode == 0  # ohne --hiro-set bleibt alles wie bisher
+    process = _dry_run(tmp_path, flat_only, extra_args=["--hiro-set", "reward_mode=gated"])
+    assert process.returncode != 0 and "--hiro-set" in process.stdout + process.stderr
+    assert not process.stdout.strip()  # kein Lauf wird aufgelistet
+
+
+def test_hiro_set_with_a_hierarchical_system_still_works(tmp_path):
+    process = _dry_run(tmp_path, _ONE_CELL, extra_args=["--hiro-set", "reward_mode=gated"])
+    assert process.returncode == 0, process.stdout + process.stderr
+    hier = [line for line in process.stdout.splitlines() if "train_hiro.py" in line]
+    assert hier and "--hiro-set reward_mode=gated" in hier[0]
