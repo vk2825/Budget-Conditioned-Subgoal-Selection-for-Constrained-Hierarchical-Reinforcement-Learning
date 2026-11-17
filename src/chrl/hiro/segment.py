@@ -29,6 +29,13 @@ class Segment:
         return float(self.rewards.sum())
 
     @property
+    def gated_reward_sum(self) -> float:
+        """Belohnung nur der gültigen Schritte, nach denen das echte Restbudget (nicht die Netzeingabe) noch >= 0 ist."""
+        valid = self.valid_len
+        remaining = self.budget_before - np.cumsum(self.costs[:valid])
+        return float(self.rewards[:valid][remaining >= 0].sum())
+
+    @property
     def cost_sum(self) -> float:
         return float(self.costs.sum())
 

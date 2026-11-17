@@ -89,7 +89,8 @@ def train_hiro(
             "valid_len": ()}, _derived(seed, 4))
     multiplier = LagrangeMultiplier(cfg.lambda_init, agent.lambda_lr_high)
     overshoot_mode = hiro_cfg.cost_signal == "overshoot"
-    window = {name: CostWindow(cfg.cost_window) for name in ("ret", "cost", "len", "over")}
+    gated_mode = hiro_cfg.reward_mode == "gated"
+    window = {name: CostWindow(cfg.cost_window) for name in ("ret", "cost", "len", "over", "ret_gated")}
     rng = np.random.default_rng(_derived(seed, 1))  # Zufallsziele und Zufallsaktionen (gleich für beide Schalterstellungen)
     relabel_rng = np.random.default_rng(_derived(seed, 2))
 
@@ -123,7 +124,7 @@ def train_hiro(
     obs, info = env.reset(seed=_derived(seed, 100))  # Layout je Episode nur von Seed und Episodennummer abhängig
     require_finite("Reset", observation=obs)
     pose, remaining = info["pose"], info["budget_remaining"]
-    ep_ret = ep_cost = ep_over = 0.0
+    ep_ret = ep_cost = ep_over = ep_ret_gated = 0.0
     ep_steps = 0
     multiplier_values: list[float] = []
     multiplier_updates = 0
@@ -145,8 +146,9 @@ def train_hiro(
             seg = run_segment(env, agent.low, obs, pose, goal, k, rng, random_phase, on_low_transition)
             valid = seg.valid_len
             high_next = agent.high_obs(seg.obs[valid], seg.budget_after, budget)
+            high_reward = seg.gated_reward_sum if gated_mode else seg.reward_sum
             high_buffer.add(
-                obs=high_obs, act=goal / scale, reward=seg.reward_sum, cost=seg.overshoot if overshoot_mode else seg.cost_sum,
+                obs=high_obs, act=goal / scale, reward=high_reward, cost=seg.overshoot if overshoot_mode else seg.cost_sum,
                 done=float(seg.terminated), next_obs=high_next, seg_obs=seg.obs, seg_acts=seg.acts, seg_poses=seg.poses,
                 goal0=goal, valid_len=float(valid),
             )
@@ -156,6 +158,8 @@ def train_hiro(
 
             ep_ret, ep_cost, ep_steps = ep_ret + seg.reward_sum, ep_cost + seg.cost_sum, ep_steps + valid
             ep_over += seg.overshoot
+            if gated_mode:
+                ep_ret_gated += high_reward
             if abs(seg.budget_after - (budget - ep_cost)) > 1e-6 * max(1.0, abs(budget)):
                 raise RuntimeError(
                     f"Restbudget {seg.budget_after:g} der Umgebung passt nicht zu Budget {budget:g} minus Kosten {ep_cost:g}")
@@ -164,7 +168,9 @@ def train_hiro(
                 window["cost"].add(ep_cost)
                 window["len"].add(ep_steps)
                 window["over"].add(ep_over)
-                ep_ret = ep_cost = ep_over = 0.0
+                if gated_mode:
+                    window["ret_gated"].add(ep_ret_gated)
+                ep_ret = ep_cost = ep_over = ep_ret_gated = 0.0
                 ep_steps = 0
                 episodes_done += 1
                 obs, info = env.reset(seed=_derived(seed, 100 + episodes_done))
@@ -204,6 +210,8 @@ def train_hiro(
                 }
                 if overshoot_mode:
                     row["Metrics/EpOvershoot"] = _or_nan(window["over"].mean())
+                if gated_mode:
+                    row["Metrics/EpRetGated"] = _or_nan(window["ret_gated"].mean())
                 writer.write_epoch(row)
                 multiplier_values.clear()
                 multiplier_updates = 0

@@ -10,6 +10,7 @@ _RANGES = {
     "k": (1, True), "goal_scale": (0.0, False), "relabel_candidates": (0, True), "relabel_std": (0.0, False),
 }
 _COST_SIGNALS = ("expected", "overshoot")
+_REWARD_MODES = ("plain", "gated")
 
 
 @dataclass(frozen=True)
@@ -27,8 +28,13 @@ class HiroConfig:
     # vergleicht die mittlere Episodenüberschreitung mit overshoot_limit_frac * B. Fehlen die Schlüssel, gilt "expected".
     cost_signal: str = "expected"
     overshoot_limit_frac: float | None = None
+    # Belohnung des High-Levels. "plain": Summe der Umgebungsbelohnung des Segments (bisheriges Verhalten). "gated": nur die
+    # Belohnung der Schritte, nach denen das echte Restbudget der Umgebung noch >= 0 ist. Fehlt der Schlüssel, gilt "plain".
+    reward_mode: str = "plain"
 
     def __post_init__(self):
+        if self.reward_mode not in _REWARD_MODES:
+            raise ValueError(f"Hierarchie-Konfiguration: reward_mode={self.reward_mode!r} muss eines von {_REWARD_MODES} sein")
         if self.cost_signal not in _COST_SIGNALS:
             raise ValueError(f"Hierarchie-Konfiguration: cost_signal={self.cost_signal!r} muss eines von {_COST_SIGNALS} sein")
         frac = self.overshoot_limit_frac
@@ -42,17 +48,19 @@ class HiroConfig:
             raise ValueError(f"Hierarchie-Konfiguration: overshoot_limit_frac={frac} muss eine endliche Zahl > 0 sein (oder fehlen)")
 
     def to_dict(self) -> dict:
-        """Wie `dataclasses.asdict`, aber ohne die Schlüssel des Kostensignals, solange sie Standardwerte haben.
+        """Wie `dataclasses.asdict`, aber ohne die Schlüssel des Kostensignals und `reward_mode`, solange sie Standardwerte haben.
 
         Der Fingerabdruck (`config_hash`) und `hiro_config.json` älterer und laufender Läufe bleiben so unverändert.
         """
         data = asdict(self)
         if self.cost_signal == "expected" and self.overshoot_limit_frac is None:
             del data["cost_signal"], data["overshoot_limit_frac"]
+        if self.reward_mode == "plain":
+            del data["reward_mode"]
         return data
 
 
-_OPTIONAL = ("budget_floor", "cost_signal", "overshoot_limit_frac")
+_OPTIONAL = ("budget_floor", "cost_signal", "overshoot_limit_frac", "reward_mode")
 
 
 def _read_floor(value) -> float | None:
@@ -79,4 +87,5 @@ def load_hiro_config(path: Path, overrides: dict | None = None) -> HiroConfig:
     return HiroConfig(
         **values, budget_floor=_read_floor(raw.get("budget_floor")),
         cost_signal=coerce("cost_signal", raw.get("cost_signal", "expected"), str),
-        overshoot_limit_frac=None if frac is None else coerce("overshoot_limit_frac", frac, float))
+        overshoot_limit_frac=None if frac is None else coerce("overshoot_limit_frac", frac, float),
+        reward_mode=coerce("reward_mode", raw.get("reward_mode", "plain"), str))
