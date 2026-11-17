@@ -160,7 +160,7 @@ def test_committed_overshoot_rule_has_the_registered_values():
                 "scaling_pairs": [{"name": "budget_10_vs_25", "a": {"budget": 10, "episode_len": 1000},
                                    "b": {"budget": 25, "episode_len": 1000}}],
                 "min_seeds": 5, "steps": 2_500_000, "k": 25, "goal_scale": 0.75, "scaling_primary": False,
-                "constraint": {"metric": "overshoot", "limit_frac": None, "tolerance": 1.5}}
+                "constraint": {"metric": "overshoot", "limit_frac": 0.4, "tolerance": 1.5}}
     assert COMMITTED_RULE == expected
 
 
@@ -171,9 +171,9 @@ def test_committed_follow_up_matrix_has_the_registered_values():
         "seeds": list(range(200, 210)), "order": "seed_major"}
 
 
-def test_the_limit_fraction_of_the_committed_rule_is_the_documented_placeholder():
-    # Wird nach dem Pilot in einem eigenen Commit eingetragen, vor jeder Auswertung echter Daten dieses Experiments.
-    assert COMMITTED_RULE["constraint"]["limit_frac"] is None
+def test_the_limit_fraction_of_the_committed_rule_is_the_one_chosen_by_the_pilot():
+    # Vom Piloten gewählt (2026-11-11, Exit 0), in einem eigenen Commit vor jeder Auswertung echter Daten eingetragen.
+    assert COMMITTED_RULE["constraint"]["limit_frac"] == 0.4
 
 
 def _script_module():
@@ -198,19 +198,24 @@ def test_committed_rule_and_matrix_pass_the_consistency_checks_of_the_script():
     assert named == matrix_cells  # die Zellen der Regel decken die ganze Matrix ab
 
 
-def test_using_the_committed_rule_before_the_pilot_raises_a_clear_error():
+def test_using_a_rule_without_the_pilot_value_raises_a_clear_error():
+    # Die Regel vor dem Eintrag des Pilotwerts (limit_frac null) bricht laut ab, kein stiller Ersatzwert.
+    without_pilot = {**COMMITTED_RULE, "constraint": {**COMMITTED_RULE["constraint"], "limit_frac": None}}
     with pytest.raises(ValueError, match="limit_frac fehlt, der Pilot muss zuerst ausgewertet werden"):
-        constraint_settings(COMMITTED_RULE)
+        constraint_settings(without_pilot)
     with pytest.raises(ValueError, match="limit_frac fehlt"):
-        cell_table(pd.DataFrame(columns=RUN_COLUMNS + ["overshoot"]), COMMITTED_RULE)
+        cell_table(pd.DataFrame(columns=RUN_COLUMNS + ["overshoot"]), without_pilot)
 
 
-def test_the_script_aborts_with_the_committed_rule_before_the_pilot_and_writes_nothing(tmp_path):
+def test_the_script_aborts_with_a_rule_without_the_pilot_value_and_writes_nothing(tmp_path):
     runs, out = tmp_path / "runs", tmp_path / "out"
     runs.mkdir()
+    rule_without_pilot = tmp_path / "rule_without_pilot.yaml"
+    rule_without_pilot.write_text(yaml.safe_dump({**COMMITTED_RULE, "constraint": {**COMMITTED_RULE["constraint"], "limit_frac": None}}),
+                                  encoding="utf-8")
     command = [sys.executable, str(SCRIPT), "--runs-dir", str(runs), "--out-dir", str(out),
                "--matrix", str(REPO / "configs" / "sweep_overshoot.yaml"),
-               "--rule", str(REPO / "configs" / "overshoot_analysis.yaml")]
+               "--rule", str(rule_without_pilot)]
     process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                              env={**os.environ, "PYTHONUTF8": "1"})
     assert process.returncode == 2 and "limit_frac fehlt" in process.stderr and "Läufe:" not in process.stdout

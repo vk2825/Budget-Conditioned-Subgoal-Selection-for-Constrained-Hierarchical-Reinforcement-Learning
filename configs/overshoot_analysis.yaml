@@ -34,7 +34,7 @@ env_id: SafetyPointGoal1-v0
 # In sweep_paired.csv und sweep_scaling.csv gilt: `effect` ist die reine Statistik, `comparable` das Tor (False in den Zeilen
 # des Returns, deren Zelle die Bedingung verfehlt; die Konsole schreibt dort "Effekt: nicht bewertet"). Die Bedingung braucht
 # eine Kennzahl, die für CHRL kleiner besser ist (better: lower).
-constraint: {metric: overshoot, limit_frac: null, tolerance: 1.5}   # limit_frac: null = Platzhalter bis zum Pilot (siehe oben)
+constraint: {metric: overshoot, limit_frac: 0.4, tolerance: 1.5}   # limit_frac 0,4: Wahl des Piloten vom 2026-11-11 (Exit 0, configs/overshoot_pilot_rule.yaml), vor jeder Auswertung der Hauptlaufdaten eingetragen
 
 # Zellen der Fragestellungen (alle müssen in configs/sweep_overshoot.yaml stehen und zusammen die ganze Matrix abdecken):
 rq1_cell: {budget: 25, episode_len: 1000}
