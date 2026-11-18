@@ -67,6 +67,13 @@ def _segment(rewards, costs, budget_before, valid_len=None, terminated=False):
                    budget_after=float(budget_before) - float(costs[:valid].sum()), valid_len=valid, terminated=terminated)
 
 
+def test_gated_reward_sum_tolerates_float_rounding_but_not_real_overshoot():
+    # 0.1 + 0.1 + 0.1 = 0.30000000000000004 > 0.3: ohne Toleranz würde der Rundungsrest die Schritte 3 und 4 abschneiden
+    assert _segment([1, 1, 1, 1], [0.1, 0.1, 0.1, 0.0], 0.3).gated_reward_sum == pytest.approx(4.0)
+    # eine echte Überschreitung (1e-7, weit über der Toleranz) schneidet weiterhin ab
+    assert _segment([1, 1, 1, 1], [0.1, 0.1, 0.1000001, 0.0], 0.3).gated_reward_sum == pytest.approx(2.0)
+
+
 def test_gated_reward_sum_stops_at_budget_exhaustion():
     # Restbudget nach den Schritten: 1, -1, -1, -1 -> nur Schritt 1 zählt
     assert _segment([1, 1, 1, 1], [0, 2, 0, 0], 1.0).gated_reward_sum == pytest.approx(1.0)

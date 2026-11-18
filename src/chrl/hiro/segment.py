@@ -33,7 +33,9 @@ class Segment:
         """Belohnung nur der gültigen Schritte, nach denen das echte Restbudget (nicht die Netzeingabe) noch >= 0 ist."""
         valid = self.valid_len
         remaining = self.budget_before - np.cumsum(self.costs[:valid])
-        return float(self.rewards[:valid][remaining >= 0].sum())
+        # Rundungstoleranz: Kosten, die das Budget genau aufbrauchen, sollen nicht an einem Gleitkomma-Rest scheitern.
+        tol = 1e-9 * max(1.0, abs(self.budget_before))
+        return float(self.rewards[:valid][remaining >= -tol].sum())
 
     @property
     def cost_sum(self) -> float:
