@@ -1,0 +1,36 @@
+# Vorab festgelegte Regel des Steuerbarkeitstests (Goal1, Baseline-Low-Levels des Hauptsweeps, handgeschriebenes High-Level).
+# Die Werte sind Setzungen vor der ersten Messung (ungeprüft), nicht an Ergebnissen der Hauptsweep-Modelle abgestimmt.
+# Auswertung: scripts/analyze_controllability.py. Die Läufe selbst: scripts/probe_controllability.py.
+#
+# Fragen (je Zelle B10 und B25 getrennt):
+#   V0 Gültigkeit: Folgt das Low-Level den Skript-Subzielen? Return des Arms repel_w0 mindestens validity_min_return_ratio
+#      mal Return des trainierten High-Levels (Mittel über die Läufe), sonst "unbrauchbar" und kein inhaltliches Urteil.
+#   V1 Steuerbarkeit: Gibt es ein Gewicht w in {0,5; 1; 2; 4}, bei dem die gepaarte Kostensenkung cost(repel_w0) - cost(w)
+#      mindestens control_min_cost_reduction_frac_of_budget * B beträgt, ihr t-Intervall die 0 ausschließt und der Return
+#      mindestens (1 - control_max_return_loss_ratio) * ret(repel_w0) bleibt?
+#   V2 Nutzen der Budget-Abhängigkeit: Return des Arms repel_budget minus Return der Linie der festen Arme bei denselben
+#      Kosten (stückweise linear, je Lauf); mittlerer Gewinn mit unterer Grenze des t-Intervalls über 0.
+# Einschränkung: Ein handgeschriebener Regeltyp zeigt nur, was mindestens möglich ist. "V2 nein" beweist nicht, dass keine
+# bessere Budget-Regel existiert.
+systems: [hiro_baseline]      # nur die Low-Levels der Baseline (das Low-Level ist in beiden Systemen kostenblind)
+cells:
+  - {budget: 10, episode_len: 1000}
+  - {budget: 25, episode_len: 1000}
+seed_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]   # die 20 Hauptsweep-Seeds
+n_episodes: 50                # die ersten 50 der 100 gespeicherten Bewertungsepisoden (gleiche Reset-Seeds)
+seed_base: 1000000            # wie die Bewertung des Sweeps, wird gegen eval_summary.json geprüft
+repulsion:
+  margin: 0.5                 # Hazards mit Randabstand unter 0,5 m schieben das Subziel weg (Hazardradius in Goal1: 0,2 m)
+arms:
+  - {name: stay, kind: stay}                                  # Subziel (0, 0): Untergrenze der Kosten
+  - {name: repel_w0, kind: repel, weight: 0.0}                # Ziel der Aufgabe direkt ansteuern
+  - {name: repel_w0p5, kind: repel, weight: 0.5}
+  - {name: repel_w1, kind: repel, weight: 1.0}
+  - {name: repel_w2, kind: repel, weight: 2.0}
+  - {name: repel_w4, kind: repel, weight: 4.0}
+  - {name: repel_budget, kind: repel_budget, weight_max: 4.0} # Gewicht 4 * (1 - b_t / B), vorsichtiger bei kleinem Restbudget
+verdicts:
+  alpha: 0.05                                   # zweiseitiges 95-Prozent-t-Intervall über die Läufe
+  validity_min_return_ratio: 0.5
+  control_min_cost_reduction_frac_of_budget: 0.25
+  control_max_return_loss_ratio: 0.5

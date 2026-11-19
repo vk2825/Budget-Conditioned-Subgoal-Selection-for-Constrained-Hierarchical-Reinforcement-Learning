@@ -14,6 +14,11 @@ def get_pose(env) -> tuple[float, float, float]:
     return float(agent.pos[0]), float(agent.pos[1]), heading
 
 
+def get_goal_position(env) -> np.ndarray:
+    """Weltposition (x, y) des aktuellen Ziels der Aufgabe. Das Ziel wird nach dem Erreichen neu gesetzt, also bei jeder Entscheidung neu lesen."""
+    return np.asarray(env.unwrapped.task.goal.pos, dtype=float).reshape(-1)[:2]
+
+
 def get_hazards(env) -> tuple[np.ndarray, float]:
     """Mittelpunkte der Hazards als Array der Form (n, 2) und ihr gemeinsamer Radius."""
     hazards = env.unwrapped.task.hazards
