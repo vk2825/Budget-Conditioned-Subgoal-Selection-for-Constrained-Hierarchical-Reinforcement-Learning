@@ -30,6 +30,22 @@ def test_probe_rule_has_the_registered_values():
         "env_id": "SafetyPointGoal2-v0", "min_return": 1.0}
 
 
+def test_stage_two_rule_differs_from_stage_one_only_in_steps_and_folder_prefix():
+    one, two = _load("goal2_probe_rule.yaml"), _load("goal2_probe25_rule.yaml")
+    assert two["steps"] == 2_500_000 and two["runs_prefix"] == "goal2_probe25_k"
+    assert {key: value for key, value in two.items() if key not in ("steps", "runs_prefix")} == {
+        key: value for key, value in one.items() if key not in ("steps", "runs_prefix")}
+
+
+def test_evaluating_the_stage_two_rule_with_an_empty_runs_folder_ends_as_incomplete(tmp_path):
+    process = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "evaluate_k_probe.py"), "--runs-root", str(tmp_path / "runs"),
+         "--rule", str(CONFIGS / "goal2_probe25_rule.yaml"), "--out", str(tmp_path / "result.json")],
+        capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"})
+    assert process.returncode == 2, process.stdout + process.stderr
+    assert "Traceback" not in process.stderr
+
+
 def test_probe_rule_agrees_with_the_base_the_matrix_and_the_hierarchy_configs():
     rule, matrix = _load("goal2_probe_rule.yaml"), _load("goal2_probe.yaml")
     assert rule["env_id"] == _load("base_goal2.yaml")["env_id"]
