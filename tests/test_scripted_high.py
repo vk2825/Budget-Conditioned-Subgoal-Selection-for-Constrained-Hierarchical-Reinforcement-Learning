@@ -106,6 +106,20 @@ def test_get_goal_position_returns_two_coordinates():
     assert get_goal_position(_fake_env(goal=(1.5, -2.0))).shape == (2,)
 
 
+def test_cancelling_forces_fall_back_to_the_direction_of_the_task_goal():
+    # zwei Hazards links und rechts der Zielrichtung: je Hazard 0,4 Kraft nach hinten (Randabstand 0,3 von 0,5), zusammen -0,64;
+    # bei Gewicht 1 / 0,64 hebt das die Zielrichtung (+1) genau auf
+    hazards = np.array([[0.4, 0.3], [0.4, -0.3]])
+    offset = repulsion_subgoal(np.zeros(2), 0.0, np.array([3.0, 0.0]), hazards, RADIUS, SCALE, 1.0 / 0.64, MARGIN)
+    assert np.allclose(offset, [0.75, 0.0], atol=1e-9)
+
+
+@pytest.mark.parametrize("margin", [0.0, -0.5, float("nan")])
+def test_a_margin_that_is_not_positive_is_rejected(margin):
+    with pytest.raises(ValueError, match="margin"):
+        ScriptedHigh(None, _fake_env(), SCALE, {"kind": "repel", "weight": 1.0}, margin)
+
+
 def test_an_unknown_arm_kind_is_rejected():
     with pytest.raises(ValueError, match="kind"):
         ScriptedHigh(None, _fake_env(), SCALE, {"kind": "dance"}, MARGIN)

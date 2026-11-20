@@ -10,7 +10,7 @@ from chrl.envs.frames import world_to_ego
 from chrl.envs.sim_access import get_goal_position, get_hazards, get_pose
 from chrl.hiro.goals import clip_goal
 
-_KINDS = ("stay", "repel", "repel_budget")
+ARM_KINDS = ("stay", "repel", "repel_budget")
 
 
 def repulsion_subgoal(
@@ -40,8 +40,10 @@ def repulsion_subgoal(
             repulsion += away / max(dist, 1e-9) * (1.0 - max(gap, 0.0) / margin)
     combined = direction + weight * repulsion
     norm = float(np.linalg.norm(combined))
-    if norm < 1e-9:
-        return np.zeros(2)
+    if norm < 1e-9:  # Kräfte heben sich auf: dann gilt die Richtung zum Ziel (Null nur, wenn auch sie wegfällt)
+        combined, norm = direction, float(np.linalg.norm(direction))
+        if norm < 1e-9:
+            return np.zeros(2)
     return clip_goal(world_to_ego(goal_scale * combined / norm, heading), goal_scale)
 
 
@@ -53,8 +55,10 @@ class ScriptedHigh:
     """
 
     def __init__(self, low, env, goal_scale: float, arm: dict, margin: float):
-        if arm.get("kind") not in _KINDS:
-            raise ValueError(f"Unbekannte Art des Arms (kind): {arm.get('kind')!r}, erlaubt sind {_KINDS}")
+        if arm.get("kind") not in ARM_KINDS:
+            raise ValueError(f"Unbekannte Art des Arms (kind): {arm.get('kind')!r}, erlaubt sind {ARM_KINDS}")
+        if not margin > 0:  # fängt auch NaN
+            raise ValueError(f"margin muss positiv sein, ist {margin}")
         self.low, self.env, self.goal_scale, self.arm, self.margin = low, env, goal_scale, arm, margin
 
     def high_obs(self, obs: np.ndarray, remaining: float, budget: float) -> np.ndarray:
