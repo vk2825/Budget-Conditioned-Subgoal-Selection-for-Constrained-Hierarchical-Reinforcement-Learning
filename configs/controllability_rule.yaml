@@ -1,5 +1,7 @@
 # Vorab festgelegte Regel des Steuerbarkeitstests (Goal1, Baseline-Low-Levels des Hauptsweeps, handgeschriebenes High-Level).
-# Die Werte sind Setzungen vor der ersten Messung (ungeprüft), nicht an Ergebnissen der Hauptsweep-Modelle abgestimmt.
+# Die Werte sind Setzungen vor der Messung (ungeprüft), nicht an Ergebnissen der Hauptsweep-Modelle abgestimmt.
+# Eingefroren am 2026-11-21 nach dem technischen Pilot (zwei Läufe des Überschreitungs-Hauptlaufs, nicht Teil dieser Regel,
+# configs/controllability_pilot_rule.yaml); der Pilot hat keine Änderung ausgelöst. Änderungen nur mit Protokolleintrag.
 # Auswertung: scripts/analyze_controllability.py. Die Läufe selbst: scripts/probe_controllability.py.
 #
 # Fragen (je Zelle B10 und B25 getrennt):
