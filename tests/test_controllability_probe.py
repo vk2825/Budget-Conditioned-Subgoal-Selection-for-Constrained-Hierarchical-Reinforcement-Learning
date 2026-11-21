@@ -5,6 +5,7 @@ Simulator-Attribute (`unwrapped.task`), die das Skript-High-Level liest.
 """
 import copy
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,8 @@ import pandas as pd
 import pytest
 
 from chrl.eval.controllability import (
-    load_rule, parse_shard, probe_run, run_names, run_probe, select_runs, shard_runs, validate_rule)
+    MANIFEST_FILE, load_rule, parse_run_name, parse_shard, probe_run, rule_fingerprint, run_names, run_probe, select_runs, shard_runs,
+    validate_rule, write_manifest)
 from chrl.eval.run import evaluate_run_dir
 from test_eval_run import CENTERS, EPISODE_LEN, HEADING, FakeEnv, _hazards, _write_run
 
@@ -142,6 +144,7 @@ def test_run_probe_writes_one_file_per_run_skips_finished_runs_and_leaves_no_par
     for seed in (0, 1):
         (root / _name(seed)).mkdir(parents=True)
     out.mkdir()
+    write_manifest(out, RULE)  # der Ordner stammt aus einem früheren Start mit derselben Regel
     finished = out / f"controllability_{_name(0)}.csv"
     finished.write_text("fertig", encoding="utf-8")
     calls = []
@@ -152,7 +155,7 @@ def test_run_probe_writes_one_file_per_run_skips_finished_runs_and_leaves_no_par
 
     failed = run_probe(root, RULE, out, probe=failing, log=lambda message: None)
     assert calls == [_name(1)] and failed == [_name(1)]  # der fertige Lauf wird übersprungen
-    assert [p.name for p in out.iterdir()] == [finished.name] and finished.read_text(encoding="utf-8") == "fertig"
+    assert _listing(out) == [finished.name] and finished.read_text(encoding="utf-8") == "fertig"
 
     class BrokenWrite:
         def to_csv(self, path, **kwargs):
@@ -161,15 +164,70 @@ def test_run_probe_writes_one_file_per_run_skips_finished_runs_and_leaves_no_par
 
     failed = run_probe(root, RULE, out, probe=lambda run_dir, rule: BrokenWrite(), log=lambda message: None)
     assert failed == [_name(1)]
-    assert [p.name for p in out.iterdir()] == [finished.name]  # auch die halb geschriebene Temp-Datei ist weg
+    assert _listing(out) == [finished.name]  # auch die halb geschriebene Temp-Datei ist weg
 
     ok = run_probe(root, RULE, out, probe=lambda run_dir, rule: _frame(), log=lambda message: None)
     assert ok == []
-    assert sorted(p.name for p in out.iterdir()) == sorted([finished.name, f"controllability_{_name(1)}.csv"])
+    assert _listing(out) == sorted([finished.name, f"controllability_{_name(1)}.csv"])
     assert list(pd.read_csv(out / f"controllability_{_name(1)}.csv").columns) == COLUMNS
 
     run_probe(root, RULE, out, probe=failing, log=lambda message: None)  # alles fertig: nichts wird neu gerechnet
     assert calls == [_name(1)]
+
+
+def _listing(out: Path) -> list[str]:
+    """Dateien im Ausgabeordner ohne das Manifest."""
+    return sorted(p.name for p in out.iterdir() if p.name != MANIFEST_FILE)
+
+
+def _two_runs(tmp_path):
+    root = tmp_path / "runs"
+    for seed in (0, 1):
+        (root / _name(seed)).mkdir(parents=True)
+    return root, tmp_path / "out"
+
+
+def test_a_fresh_start_writes_the_manifest_with_the_rule_fingerprint(tmp_path):
+    root, out = _two_runs(tmp_path)
+    run_probe(root, RULE, out, probe=lambda run_dir, rule: _frame(), log=lambda message: None)
+    stored = json.loads((out / MANIFEST_FILE).read_text(encoding="utf-8"))
+    assert stored == {"rule_fingerprint": rule_fingerprint(RULE)}
+
+
+def test_a_restart_with_a_changed_rule_stops_instead_of_mixing_old_and_new_runs(tmp_path):
+    root, out = _two_runs(tmp_path)
+    run_probe(root, RULE, out, probe=lambda run_dir, rule: _frame(), log=lambda message: None)
+    changed = copy.deepcopy(RULE)
+    changed["repulsion"]["margin"] = 0.7
+    calls = []
+    with pytest.raises(ValueError, match="passt nicht"):
+        run_probe(root, changed, out, probe=lambda run_dir, rule: calls.append(run_dir) or _frame(), log=lambda message: None)
+    assert calls == []
+    other_arms = copy.deepcopy(RULE)
+    other_arms["arms"][2]["weight_max"] = 2.0
+    with pytest.raises(ValueError, match="passt nicht"):
+        run_probe(root, other_arms, out, probe=lambda run_dir, rule: _frame(), log=lambda message: None)
+
+
+def test_the_fingerprint_ignores_seeds_and_cells_so_that_shards_and_extensions_share_a_folder():
+    wider = copy.deepcopy(RULE)
+    wider["seed_ids"] = [0, 1, 2, 3]
+    wider["cells"] = RULE["cells"] + [{"budget": 10, "episode_len": EPISODE_LEN}]
+    assert rule_fingerprint(wider) == rule_fingerprint(RULE)
+
+
+def test_run_files_without_a_manifest_stop_the_start(tmp_path):
+    root, out = _two_runs(tmp_path)
+    out.mkdir()
+    (out / f"controllability_{_name(0)}.csv").write_text("unbekannte Herkunft", encoding="utf-8")
+    with pytest.raises(ValueError, match=MANIFEST_FILE):
+        run_probe(root, RULE, out, probe=lambda run_dir, rule: _frame(), log=lambda message: None)
+
+
+def test_parse_run_name_reads_the_cell_and_seed_or_fails():
+    assert parse_run_name("hiro_baseline_B25_T1000_s7") == {"system": "hiro_baseline", "budget": 25.0, "episode_len": 1000, "seed": 7}
+    with pytest.raises(ValueError, match="Form"):
+        parse_run_name("irgendein_ordner")
 
 
 def test_a_missing_run_stops_before_any_work(tmp_path):

@@ -34,3 +34,4 @@ verdicts:
   validity_min_return_ratio: 0.5
   control_min_cost_reduction_frac_of_budget: 0.25
   control_max_return_loss_ratio: 0.5
+  v2_min_valid_fraction: 0.5                    # V2 gilt nur, wenn mindestens diese Fraktion der Läufe (und mindestens 2) eine bestimmbare Linie hat

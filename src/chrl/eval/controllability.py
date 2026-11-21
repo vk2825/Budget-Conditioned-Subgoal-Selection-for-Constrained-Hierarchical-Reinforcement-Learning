@@ -7,6 +7,7 @@ Die Laufordner werden nur gelesen. Das Ergebnis je Lauf ist eine CSV-Datei, die 
 wird: ein Neustart überspringt fertige Läufe, und ein abgebrochener Lauf hinterlässt keine halbe Datei.
 """
 import torch  # noqa: F401  # muss unter Windows vor pandas & Co. geladen werden (sonst WinError 1114)
+import hashlib
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from chrl.eval.scripted_high import ARM_KINDS, ScriptedHigh
 from chrl.hiro.agent import HiroAgent
 
 TRAINED_ARM = "trained"
+MANIFEST_FILE = "probe_manifest.json"
 RESULT_COLUMNS = ["run", "system", "budget", "episode_len", "seed", "arm", "episode", "reset_seed", "ret", "cost", "length", "satisfied"]
 _STORED_COLUMNS = ["episode", "reset_seed", "ret", "cost", "length", "satisfied"]
 _RUN_NAME = re.compile(r"^(?P<system>.+)_B(?P<budget>\d+(?:\.\d+)?)_T(?P<episode_len>\d+)_s(?P<seed>\d+)$")
@@ -96,6 +98,43 @@ def _budget_text(budget) -> str:
 
 def run_name(system: str, budget, episode_len, seed) -> str:
     return f"{system}_B{_budget_text(budget)}_T{int(episode_len)}_s{int(seed)}"
+
+
+def parse_run_name(name: str) -> dict:
+    """`<system>_B<budget>_T<episode_len>_s<seed>` -> `{system, budget, episode_len, seed}`; sonst `ValueError`."""
+    match = _RUN_NAME.match(name)
+    if match is None:
+        raise ValueError(f"Der Laufname {name!r} hat nicht die Form <system>_B<budget>_T<episode_len>_s<seed>")
+    return {"system": match["system"], "budget": float(match["budget"]), "episode_len": int(match["episode_len"]),
+            "seed": int(match["seed"])}
+
+
+def rule_fingerprint(rule: dict) -> str:
+    """Hash der Regelteile, die das Verhalten der Arme bestimmen (Arme, Abstoßung, Episodenzahl, seed_base).
+
+    Seeds und Zellen gehören nicht dazu: Anteile (`--shard`) und spätere Erweiterungen sollen im selben Ordner möglich bleiben."""
+    rule = validate_rule(rule)
+    relevant = {key: rule[key] for key in ("arms", "repulsion", "n_episodes", "seed_base")}
+    return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def write_manifest(out_dir: Path, rule: dict) -> None:
+    """Legt `probe_manifest.json` mit dem Regel-Fingerabdruck an (atomar)."""
+    path = Path(out_dir) / MANIFEST_FILE
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"rule_fingerprint": rule_fingerprint(rule)}, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def check_manifest(out_dir: Path, rule: dict) -> None:
+    """Der Ordner muss zur Regel gehören: Manifest vorhanden und gleich dem Fingerabdruck, sonst `ValueError`."""
+    path = Path(out_dir) / MANIFEST_FILE
+    if not path.exists():
+        raise ValueError(f"{path} fehlt: es ist unbekannt, mit welcher Regel die Läufe in {out_dir} entstanden sind")
+    stored = json.loads(path.read_text(encoding="utf-8")).get("rule_fingerprint")
+    if stored != rule_fingerprint(rule):
+        raise ValueError(f"Die Regel passt nicht zu {path}: die Läufe in {out_dir} entstanden mit anderen Armen, Abstoßung, "
+                         "Episodenzahl oder seed_base. Neuen Ausgabeordner verwenden")
 
 
 def run_names(rule: dict) -> list[str]:
@@ -221,6 +260,12 @@ def run_probe(runs_root: Path, rule: dict, out_dir: Path, shard: tuple[int, int]
     runs = shard_runs(select_runs(runs_root, rule), *shard)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if (out_dir / MANIFEST_FILE).exists():
+        check_manifest(out_dir, rule)  # Ordner einer anderen Regel: Abbruch vor jeder Arbeit statt Mischung alter und neuer Läufe
+    elif any(out_dir.glob("controllability_*.csv")):
+        raise ValueError(f"{out_dir} enthält Lauf-Dateien ohne {MANIFEST_FILE}: Herkunft unbekannt, neuen Ausgabeordner verwenden")
+    else:
+        write_manifest(out_dir, rule)
     failed = []
     log(f"Start: {len(runs)} Läufe (Anteil {shard[0]}/{shard[1]}), {len(rule['arms'])} Arme, {rule['n_episodes']} Episoden je Arm")
     for run_dir in runs:
