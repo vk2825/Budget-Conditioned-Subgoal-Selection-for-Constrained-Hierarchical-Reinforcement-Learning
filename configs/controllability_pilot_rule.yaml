@@ -1,7 +1,7 @@
 # Pilot des Steuerbarkeitstests (Plan 7, Task 4): nur technische Prüfung am echten Simulator, keine inhaltliche Messung.
 # Zwei Läufe des Überschreitungs-Hauptlaufs (Baseline, B10, Seeds 200 und 201, nicht Teil des Hauptsweeps) und je 10 Episoden.
-# Arme und Abstoßung sind dieselben wie in der Hauptregel (controllability_rule.yaml), damit der Pilot genau das prüft,
-# was später läuft. Der Pilot liefert keine Urteile (V0 bis V2); die Auswertung auf zwei Läufen wäre nicht aussagekräftig.
+# Arme und Abstoßung waren beim Pilot dieselben wie in der Hauptregel (controllability_rule.yaml). Nach dem Pilot wurde die
+# Hauptregel einmal erweitert (Eintrag 90: Gewichte 8 und 16, Budget-Arm mit weight_max 16); diese Datei bleibt als Stand des Pilots. Der Pilot liefert keine Urteile (V0 bis V2); die Auswertung auf zwei Läufen wäre nicht aussagekräftig.
 systems: [hiro_baseline]
 cells:
   - {budget: 10, episode_len: 1000}

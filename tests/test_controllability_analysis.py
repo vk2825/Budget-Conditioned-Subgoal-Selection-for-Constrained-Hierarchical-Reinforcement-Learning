@@ -431,6 +431,16 @@ def test_the_committed_rule_passes_the_verdict_validation():
     validate_verdicts(yaml.safe_load(path.read_text(encoding="utf-8")))
 
 
+def test_the_committed_rule_reaches_the_budget_region_and_has_one_budget_arm_with_weight_max_16():
+    import yaml
+    path = Path(__file__).resolve().parents[1] / "configs" / "controllability_rule.yaml"
+    rule = yaml.safe_load(path.read_text(encoding="utf-8"))
+    weights = {a["name"]: a["weight"] for a in rule["arms"] if a["kind"] == "repel"}
+    assert weights["repel_w8"] == 8.0 and weights["repel_w16"] == 16.0
+    budget_arms = [a for a in rule["arms"] if a["kind"] == "repel_budget"]
+    assert [(a["name"], a["weight_max"]) for a in budget_arms] == [("repel_budget", 16.0)]
+
+
 # ---------------------------------------------------------------- Bericht
 
 

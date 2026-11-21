@@ -251,7 +251,7 @@ def test_shards_partition_the_runs_without_overlap():
 
 def test_the_committed_rule_loads_and_names_the_forty_runs():
     rule = load_rule(CONFIGS / "controllability_rule.yaml")
-    assert len(rule["arms"]) == 7
+    assert len(rule["arms"]) == 9
     names = run_names(rule)
     assert len(names) == 40 and names[0] == "hiro_baseline_B10_T1000_s0" and names[-1] == "hiro_baseline_B25_T1000_s19"
 
