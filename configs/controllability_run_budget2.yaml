@@ -1,0 +1,19 @@
+# Zu rechnende Arme des zweiten Budget-Regeltyps (Eintrag 93): die drei neuen Schwellen-Arme und der Prüfarm repel_w0.
+# repel_w0 ist schon im ersten Hauptlauf gerechnet (Eintrag 92); die Zeilen müssen nach dem erneuten Rechnen gleich sein
+# (Test auf Reproduzierbarkeit beim Zusammenführen, scripts/merge_controllability.py). Sonst gilt nichts davon.
+# Läufe, Episoden, Abstoßung und seed_base wie configs/controllability_rule.yaml; die Urteile stehen in
+# configs/controllability_rule_budget2.yaml.
+systems: [hiro_baseline]
+cells:
+  - {budget: 10, episode_len: 1000}
+  - {budget: 25, episode_len: 1000}
+seed_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+n_episodes: 50
+seed_base: 1000000
+repulsion:
+  margin: 0.5
+arms:
+  - {name: repel_w0, kind: repel, weight: 0.0}
+  - {name: repel_thr75, kind: repel_threshold, threshold: 0.75, weight_above: 0.0, weight_below: 16.0}
+  - {name: repel_thr50, kind: repel_threshold, threshold: 0.5, weight_above: 0.0, weight_below: 16.0}
+  - {name: repel_thr25, kind: repel_threshold, threshold: 0.25, weight_above: 0.0, weight_below: 16.0}

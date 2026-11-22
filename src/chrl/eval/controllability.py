@@ -84,6 +84,12 @@ def validate_rule(rule: dict) -> dict:
             _non_negative_finite(arm.get("weight"), f"weight von {name}")
         if arm["kind"] == "repel_budget":
             _non_negative_finite(arm.get("weight_max"), f"weight_max von {name}")
+        if arm["kind"] == "repel_threshold":
+            threshold = arm.get("threshold")
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 < threshold < 1:  # fängt auch NaN
+                raise ValueError(f"threshold von {name} muss eine Zahl zwischen 0 und 1 sein, ist {threshold!r}")
+            _non_negative_finite(arm.get("weight_above"), f"weight_above von {name}")
+            _non_negative_finite(arm.get("weight_below"), f"weight_below von {name}")
     return rule
 
 

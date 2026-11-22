@@ -16,6 +16,9 @@ Intervalle sind t-Intervalle über die Läufe (`alpha` der Regel).
      bestimmbar ist (Kosten außerhalb der Spanne, weniger als drei verschiedene Kosten, nicht endliche Werte), zählen nicht mit
      und werden mit Grund gezählt. Sind es weniger als zwei oder weniger als `v2_min_valid_fraction` der Läufe, ist V2 nicht
      bestimmbar (`passed` ist `None`): sonst entschiede eine kleine, nach dem Ergebnis ausgewählte Teilmenge.
+     Mit mehreren Budget-Armen (Art `repel_budget` oder `repel_threshold`) wird jeder Arm gegen die obere Hülle der festen Arme
+     gelegt (strenger als die Linie: gemischte Gewichte erreichen die Hülle ohne `b_t`), mit `alpha` durch die Zahl der Arme geteilt;
+     V2 ist ja, wenn ein Arm besteht. Der Gewinn gegen die Linie steht beschreibend daneben.
   Mit weniger als zwei Läufen ist auch V1 nicht bestimmbar (kein Intervall).
 
 Die Läufe werden streng eingelesen: Dateiname, Spalten (system, budget, episode_len, seed, reset_seed) und das Manifest der
@@ -39,6 +42,7 @@ RUN_FILE_PREFIX = "controllability_"
 TABLE_FILE = "analysis_cell_arm_table.csv"
 REPORT_FILE = "analysis_verdicts.json"
 METRICS = ("ret", "cost", "satisfied")
+BUDGET_KINDS = ("repel_budget", "repel_threshold")  # Arme, deren Gewicht vom Restbudget abhängt
 _COST_TIE = 9  # Kosten werden für die Gleichstandsprüfung auf diese Nachkommastellen gerundet
 _VERDICT_KEYS = ("alpha", "validity_min_return_ratio", "control_min_cost_reduction_frac_of_budget", "control_max_return_loss_ratio",
                  "v2_min_valid_fraction")
@@ -71,10 +75,6 @@ def cell_key(cell: dict) -> str:
     return f"B{int(budget)}" if budget.is_integer() else f"B{budget:g}"
 
 
-def _arm_names(rule: dict, kind: str) -> list[str]:
-    return [arm["name"] for arm in rule["arms"] if arm["kind"] == kind]
-
-
 def _weights(rule: dict) -> dict[str, float]:
     return {arm["name"]: float(arm["weight"]) for arm in rule["arms"] if arm["kind"] == "repel"}
 
@@ -86,11 +86,19 @@ def _zero_weight_arm(rule: dict) -> str:
     return zero[0]
 
 
+def _budget_arms(rule: dict) -> list[str]:
+    """Alle Budget-Arme der Regel (Art `repel_budget` oder `repel_threshold`) in der Reihenfolge der Regel; mindestens einer."""
+    names = [arm["name"] for arm in rule["arms"] if arm["kind"] in BUDGET_KINDS]
+    if not names:
+        raise ValueError(f"Die Regel braucht mindestens einen Budget-Arm (Art {' oder '.join(BUDGET_KINDS)})")
+    return names
+
+
 def _budget_arm(rule: dict) -> str:
-    budget_arms = _arm_names(rule, "repel_budget")
-    if len(budget_arms) != 1:
-        raise ValueError(f"Die Regel braucht genau einen Arm der Art repel_budget, gefunden: {budget_arms}")
-    return budget_arms[0]
+    names = _budget_arms(rule)
+    if len(names) != 1:
+        raise ValueError(f"Hier ist genau ein Budget-Arm gemeint, die Regel nennt {names}: den Arm angeben")
+    return names[0]
 
 
 def validate_verdicts(rule: dict) -> dict:
@@ -115,7 +123,7 @@ def validate_verdicts(rule: dict) -> dict:
     if len(rule["systems"]) != 1:
         raise ValueError(f"Die Auswertung rechnet ein System je Regel, die Regel nennt {rule['systems']}")
     _zero_weight_arm(rule)
-    _budget_arm(rule)
+    _budget_arms(rule)
     if not any(weight > 0 for weight in _weights(rule).values()):
         raise ValueError("Die Regel braucht mindestens einen festen Arm mit Gewicht größer 0")
     keys = [cell_key(cell) for cell in rule["cells"]]
@@ -224,12 +232,25 @@ def cell_arm_table(df: pd.DataFrame, rule: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _upper_hull(xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Obere konkave Hülle von Punkten mit aufsteigendem `xs` (Monotone Chain): Punkte unter der Sehne fallen heraus."""
+    hull: list[tuple[float, float]] = []
+    for point in zip(xs.tolist(), ys.tolist()):
+        while len(hull) >= 2 and ((hull[-1][0] - hull[-2][0]) * (point[1] - hull[-2][1])
+                                  - (hull[-1][1] - hull[-2][1]) * (point[0] - hull[-2][0])) >= 0:
+            hull.pop()
+        hull.append(point)
+    return np.array([p[0] for p in hull]), np.array([p[1] for p in hull])
+
+
 def frontier_gain(run_df: pd.DataFrame, rule: dict, arm: str | None = None) -> dict:
     """Return von `arm` (Standard: der Budget-Arm) minus Return der Linie der festen Arme bei den Kosten von `arm`, ein Lauf.
 
     Die Linie verbindet die festen Arme (Art `repel`) nach Kosten sortiert stückweise linear; Arme mit gleichen Kosten werden
-    gemittelt. Ergebnis `{"gain", "reason"}`; ist die Linie nicht bestimmbar, ist `gain` NaN und `reason` einer von `outside`
-    (Kosten außerhalb der Spanne), `too_few_points` (weniger als drei verschiedene Kosten), `not_finite`.
+    gemittelt. Ergebnis `{"gain", "hull_gain", "reason"}`; `hull_gain` ist der Gewinn gegenüber der oberen konkaven Hülle derselben
+    Punkte (Sehnen zwischen festen Armen: ein Gewicht, das zwischen Episoden gemischt wird, erreicht sie ohne `b_t`). Ist die Linie
+    nicht bestimmbar, sind `gain` und `hull_gain` NaN und `reason` einer von `outside` (Kosten außerhalb der Spanne),
+    `too_few_points` (weniger als drei verschiedene Kosten), `not_finite`.
     """
     rule = validate_verdicts(rule)
     arm = arm or _budget_arm(rule)
@@ -243,30 +264,40 @@ def frontier_gain(run_df: pd.DataFrame, rule: dict, arm: str | None = None) -> d
     points = means.loc[fixed]
     target = means.loc[arm]
     if not (np.isfinite(points.to_numpy()).all() and np.isfinite(target.to_numpy()).all()):
-        return {"gain": math.nan, "reason": "not_finite"}
+        return {"gain": math.nan, "hull_gain": math.nan, "reason": "not_finite"}
     merged = (points.assign(cost_key=points["cost"].round(_COST_TIE)).groupby("cost_key")[["cost", "ret"]].mean()
               .sort_values("cost"))
     if len(merged) < 3:
-        return {"gain": math.nan, "reason": "too_few_points"}
+        return {"gain": math.nan, "hull_gain": math.nan, "reason": "too_few_points"}
     xs, ys = merged["cost"].to_numpy(), merged["ret"].to_numpy()
     cost = float(target["cost"])
     tolerance = 10.0 ** -_COST_TIE
     if cost < xs[0] - tolerance or cost > xs[-1] + tolerance:
-        return {"gain": math.nan, "reason": "outside"}
-    return {"gain": float(target["ret"] - np.interp(cost, xs, ys)), "reason": "ok"}
+        return {"gain": math.nan, "hull_gain": math.nan, "reason": "outside"}
+    hull_x, hull_y = _upper_hull(xs, ys)
+    return {"gain": float(target["ret"] - np.interp(cost, xs, ys)), "hull_gain": float(target["ret"] - np.interp(cost, hull_x, hull_y)),
+            "reason": "ok"}
 
 
-def _frontier_summary(sub: pd.DataFrame, rule: dict, arm: str | None) -> dict:
-    gains, invalid = [], Counter()
+def _frontier_summary(sub: pd.DataFrame, rule: dict, arm: str | None, alpha: float | None = None, hull: bool = False) -> dict:
+    """Gewinn je Lauf gegen die Linie (Mittel, t-Intervall zum Niveau `alpha`, Standard `verdicts.alpha`); mit `hull` zusätzlich gegen die Hülle."""
+    alpha = rule["verdicts"]["alpha"] if alpha is None else alpha
+    gains, hull_gains, invalid = [], [], Counter()
     for _, run_df in sub.groupby("run", sort=True):
         result = frontier_gain(run_df, rule, arm)
         if result["reason"] == "ok":
             gains.append(result["gain"])
+            hull_gains.append(result["hull_gain"])
         else:
             invalid[result["reason"]] += 1
-    low, high = t_interval(gains, rule["verdicts"]["alpha"])
-    return {"gain_mean": float(np.mean(gains)) if gains else math.nan, "gain_low": low, "gain_high": high,
-            "n_valid": len(gains), "n_runs": int(sub["run"].nunique()), "invalid": dict(invalid)}
+    low, high = t_interval(gains, alpha)
+    summary = {"gain_mean": float(np.mean(gains)) if gains else math.nan, "gain_low": low, "gain_high": high,
+               "n_valid": len(gains), "n_runs": int(sub["run"].nunique()), "invalid": dict(invalid)}
+    if hull:
+        hull_low, hull_high = t_interval(hull_gains, alpha)
+        summary.update(hull_gain_mean=float(np.mean(hull_gains)) if hull_gains else math.nan, hull_gain_low=hull_low,
+                       hull_gain_high=hull_high)
+    return summary
 
 
 def _validity(means: dict, rule: dict) -> dict:
@@ -306,13 +337,35 @@ def _controllability(means: dict, rule: dict, budget: float) -> dict:
             "min_return": min_return, "weights": rows}
 
 
+def _needed_valid(rule: dict, n_runs: int) -> int:
+    return max(2, math.ceil(rule["verdicts"]["v2_min_valid_fraction"] * n_runs - 1e-9))
+
+
 def _benefit(sub: pd.DataFrame, rule: dict) -> dict:
-    """V2 gilt nur, wenn mindestens zwei und mindestens `v2_min_valid_fraction` der Läufe eine bestimmbare Linie haben."""
-    summary = _frontier_summary(sub, rule, None)
-    needed = max(2, math.ceil(rule["verdicts"]["v2_min_valid_fraction"] * summary["n_runs"] - 1e-9))
-    summary["needed_valid"] = needed
-    summary["passed"] = None if summary["n_valid"] < needed else bool(summary["gain_low"] > 0)
-    return summary
+    """V2 gilt nur, wenn mindestens zwei und mindestens `v2_min_valid_fraction` der Läufe eine bestimmbare Linie haben.
+
+    Mit einem Budget-Arm gegen die Linie der festen Arme (flaches Ergebnis). Mit mehreren Budget-Armen je Arm gegen die obere
+    Hülle derselben Punkte, mit `alpha` geteilt durch die Zahl der Arme (Bonferroni); der Gewinn gegen die Linie steht daneben
+    beschreibend. `passed` ist ja, wenn mindestens ein Arm besteht, nicht bestimmbar, wenn keiner besteht und mindestens einer
+    nicht bestimmbar ist. Der Vergleich mit der Hülle ist strenger: ein Gewicht, das zwischen Episoden gemischt wird, erreicht die
+    Hülle ohne jede Abhängigkeit von `b_t`.
+    """
+    arms = _budget_arms(rule)
+    if len(arms) == 1:
+        summary = _frontier_summary(sub, rule, arms[0])
+        summary["needed_valid"] = _needed_valid(rule, summary["n_runs"])
+        summary["passed"] = None if summary["n_valid"] < summary["needed_valid"] else bool(summary["gain_low"] > 0)
+        return summary
+    alpha = rule["verdicts"]["alpha"] / len(arms)
+    per_arm = {}
+    for name in arms:
+        summary = _frontier_summary(sub, rule, name, alpha=alpha, hull=True)
+        summary["needed_valid"] = _needed_valid(rule, summary["n_runs"])
+        summary["passed"] = None if summary["n_valid"] < summary["needed_valid"] else bool(summary["hull_gain_low"] > 0)
+        per_arm[name] = summary
+    flags = [summary["passed"] for summary in per_arm.values()]
+    passed = True if any(flag is True for flag in flags) else (None if any(flag is None for flag in flags) else False)
+    return {"passed": passed, "alpha": alpha, "benchmark": "hull", "arms": per_arm}
 
 
 def _reading(v0: dict, v1: dict | None, v2: dict | None) -> str:
@@ -390,9 +443,17 @@ def _verdict_text(key: str, cell: dict) -> list[str]:
                          f"{_format(row['reduction_high'])}], Return {_format(row['ret'])}, "
                          f"Schwelle {'ja' if row['cost_ok'] else 'nein'}, Intervall {'ja' if row['interval_ok'] else 'nein'}, "
                          f"Return {'ja' if row['return_ok'] else 'nein'}")
-        lines.append(f"  V2 {_yes_no(v2['passed'])}: Gewinn {_format(v2['gain_mean'])} [{_format(v2['gain_low'])}; {_format(v2['gain_high'])}], "
-                     f"gültige Läufe {v2['n_valid']} von {v2['n_runs']} (verlangt mindestens {v2['needed_valid']}), "
-                     f"ungültig {v2['invalid'] or 'keine'}")
+        if "arms" in v2:
+            lines.append(f"  V2 {_yes_no(v2['passed'])} (je Budget-Arm gegen die Hülle der festen Arme, Niveau alpha {v2['alpha']:.4f}):")
+            for name, arm in v2["arms"].items():
+                lines.append(f"    {name}: {_yes_no(arm['passed'])}, Gewinn gegen die Hülle {_format(arm['hull_gain_mean'])} "
+                             f"[{_format(arm['hull_gain_low'])}; {_format(arm['hull_gain_high'])}], gegen die Linie {_format(arm['gain_mean'])} "
+                             f"[{_format(arm['gain_low'])}; {_format(arm['gain_high'])}] (beschreibend), gültige Läufe {arm['n_valid']} von "
+                             f"{arm['n_runs']} (verlangt mindestens {arm['needed_valid']}), ungültig {arm['invalid'] or 'keine'}")
+        else:
+            lines.append(f"  V2 {_yes_no(v2['passed'])}: Gewinn {_format(v2['gain_mean'])} [{_format(v2['gain_low'])}; {_format(v2['gain_high'])}], "
+                         f"gültige Läufe {v2['n_valid']} von {v2['n_runs']} (verlangt mindestens {v2['needed_valid']}), "
+                         f"ungültig {v2['invalid'] or 'keine'}")
     lines.append(f"  trainiert gegen die Linie (ohne Urteil): Gewinn {_format(trained['gain_mean'])} "
                  f"[{_format(trained['gain_low'])}; {_format(trained['gain_high'])}], gültig {trained['n_valid']} von {trained['n_runs']}")
     lines.append(f"  Lesart: {cell['reading']}")

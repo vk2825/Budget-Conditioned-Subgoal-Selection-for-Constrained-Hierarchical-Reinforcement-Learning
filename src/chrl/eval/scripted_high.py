@@ -10,7 +10,7 @@ from chrl.envs.frames import world_to_ego
 from chrl.envs.sim_access import get_goal_position, get_hazards, get_pose
 from chrl.hiro.goals import clip_goal
 
-ARM_KINDS = ("stay", "repel", "repel_budget")
+ARM_KINDS = ("stay", "repel", "repel_budget", "repel_threshold")
 
 
 def repulsion_subgoal(
@@ -67,6 +67,8 @@ class ScriptedHigh:
     def _weight(self, budget_fraction: float) -> float:
         if self.arm["kind"] == "repel":
             return float(self.arm["weight"])
+        if self.arm["kind"] == "repel_threshold":  # genau auf der Schwelle gilt schon das Gewicht für wenig Budget
+            return float(self.arm["weight_above"] if budget_fraction > self.arm["threshold"] else self.arm["weight_below"])
         return float(self.arm["weight_max"]) * (1.0 - min(max(budget_fraction, 0.0), 1.0))
 
     def propose_goal(self, high_obs: np.ndarray, deterministic: bool = True) -> tuple[np.ndarray, np.ndarray]:

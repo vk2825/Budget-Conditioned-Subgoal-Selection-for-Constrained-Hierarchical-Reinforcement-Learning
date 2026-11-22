@@ -1,0 +1,46 @@
+# Zweiter Budget-Regeltyp des Steuerbarkeitstests (Eintrag 93): Schwellen-Arme neben dem alten Budget-Arm.
+# Diese Regel ist die gemeinsame Auswertungsregel: alle Arme der eingefrorenen Regel (controllability_rule.yaml, unverändert,
+# Ergebnisse in Eintrag 92) plus drei neue Schwellen-Arme. Gerechnet werden nur die neuen Arme (configs/controllability_run_budget2.yaml),
+# die übrigen Zeilen kommen aus dem Ergebnisordner des ersten Hauptlaufs (scripts/merge_controllability.py, mit Prüfarm repel_w0).
+# Die Werte sind Setzungen vor der Messung (ungeprüft). Sie wurden nach Eintrag 92 gewählt, also in Kenntnis des ersten Ergebnisses
+# (der alte Budget-Arm startet mit Gewicht 0 und überzieht das Budget): das steht offen im Protokoll.
+#
+# Frage: Gibt es eine vom Restbudget abhängige Regel, die bei gleichen Kosten mehr Return erreicht als jede feste Wahl, auch als
+# jede Mischung fester Wahlen? Eine Mischung (Gewicht je Episode zufällig) erreicht die obere Hülle der festen Arme ohne b_t.
+#   Schwellen-Arm: Gewicht weight_above (0 = Ziel direkt) solange b_t / B über der Schwelle liegt, danach weight_below (16 = höchste
+#   feste Vorsicht). Schwellen 0,75 / 0,5 / 0,25: ein Viertel, die Hälfte, drei Viertel des Budgets dürfen unvorsichtig verbraucht werden.
+# V2 (hier anders als in Eintrag 92): jeder Budget-Arm (repel_budget und die drei Schwellen-Arme) gegen die obere Hülle der festen Arme,
+#   t-Intervall mit alpha geteilt durch die Zahl der Budget-Arme (vier, also 0,0125); V2 ist ja, wenn ein Arm besteht. Der Gewinn gegen
+#   die Linie der festen Arme (wie in Eintrag 92) steht beschreibend daneben; V0 und V1 unverändert (Werte identisch zu Eintrag 92).
+# Lesart (vorab): V2 ja = es gibt Spielraum für eine Budget-Abhängigkeit, den ein Lerner nutzen könnte; V2 nein = auch diese
+#   Regelfamilie bringt nichts über die Hülle. "Nein" beweist nicht, dass keine bessere Regel existiert.
+# Einschränkung: wie in Eintrag 92 lesen die Skript-Arme Ziel und Hazards direkt aus dem Simulator.
+# Auswertung: scripts/analyze_controllability.py auf dem zusammengeführten Ordner.
+systems: [hiro_baseline]
+cells:
+  - {budget: 10, episode_len: 1000}
+  - {budget: 25, episode_len: 1000}
+seed_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+n_episodes: 50
+seed_base: 1000000
+repulsion:
+  margin: 0.5
+arms:
+  - {name: stay, kind: stay}
+  - {name: repel_w0, kind: repel, weight: 0.0}
+  - {name: repel_w0p5, kind: repel, weight: 0.5}
+  - {name: repel_w1, kind: repel, weight: 1.0}
+  - {name: repel_w2, kind: repel, weight: 2.0}
+  - {name: repel_w4, kind: repel, weight: 4.0}
+  - {name: repel_w8, kind: repel, weight: 8.0}
+  - {name: repel_w16, kind: repel, weight: 16.0}
+  - {name: repel_budget, kind: repel_budget, weight_max: 16.0}
+  - {name: repel_thr75, kind: repel_threshold, threshold: 0.75, weight_above: 0.0, weight_below: 16.0}
+  - {name: repel_thr50, kind: repel_threshold, threshold: 0.5, weight_above: 0.0, weight_below: 16.0}
+  - {name: repel_thr25, kind: repel_threshold, threshold: 0.25, weight_above: 0.0, weight_below: 16.0}
+verdicts:
+  alpha: 0.05
+  validity_min_return_ratio: 0.5
+  control_min_cost_reduction_frac_of_budget: 0.25
+  control_max_return_loss_ratio: 0.5
+  v2_min_valid_fraction: 0.5
