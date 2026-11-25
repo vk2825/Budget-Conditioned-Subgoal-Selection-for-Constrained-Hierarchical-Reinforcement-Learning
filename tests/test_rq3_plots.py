@@ -12,6 +12,7 @@ from chrl.analysis.rq3_plots import plot_clearance, plot_density
 EDGES = [-math.inf, 0.0, 0.25, 0.5, 0.75, 1.0, math.inf]  # wie configs/rq3_rule.yaml
 LABELS = ["[-inf, 0)", "[0, 0.25)", "[0.25, 0.5)", "[0.5, 0.75)", "[0.75, 1)", "[1, inf)"]
 N_BINS = len(LABELS)
+SHOWN = ["< 0", "[0; 0,25)", "[0,25; 0,5)", "[0,5; 0,75)", "[0,75; 1)", "≥ 1"]  # Schreibweise wie im Text der Arbeit
 NAN = math.nan
 
 
@@ -106,13 +107,14 @@ def test_the_number_of_decisions_and_runs_per_bin_is_shown_under_the_tick_labels
     labels = [t.get_text() for t in fig.axes[-1].get_xticklabels()]
     assert len(labels) == N_BINS
     for label, base, chrl in zip(labels, FULL["hiro_baseline"], FULL["chrl"]):
-        assert f"Baseline: n = {base[0]}, 5 L." in label and f"CHRL: n = {chrl[0]}, 3 L." in label
+        assert f"Baseline: {base[0]}\n" in label and f"CHRL: {chrl[0]}\n" in label and label.endswith("(5 / 3 L.)")
 
 
 def test_a_bin_without_decisions_shows_zero_decisions_and_zero_runs():
     entries = {system: [(0, NAN, NAN)] + values[1:] for system, values in FULL.items()}
     labels = [t.get_text() for t in plot_clearance(_bins_table(entries), "B25_T1000").axes[-1].get_xticklabels()]
-    assert "Baseline: n = 0, 0 L." in labels[0] and "CHRL: n = 0, 0 L." in labels[0]
+    assert "Baseline: 0\n" in labels[0] and "CHRL: 0\n" in labels[0] and labels[0].endswith("(0 L.)")
+    assert labels[1].endswith("(5 L.)")  # gleiche Zahl bei beiden Systemen steht nur einmal
 
 
 def test_the_exceeded_budget_bin_is_labelled_and_separated():
@@ -120,7 +122,7 @@ def test_the_exceeded_budget_bin_is_labelled_and_separated():
     ax = fig.axes[-1]
     labels = [t.get_text() for t in ax.get_xticklabels()]
     assert "überschritten" in labels[0] and "überschritten" not in labels[1]
-    assert LABELS[0] in labels[0] and LABELS[1] in labels[1]  # die Beschriftung kommt aus der Spalte bin
+    assert SHOWN[0] in labels[0] and SHOWN[1] in labels[1]
     assert any(abs(line.get_xdata()[0] - 0.5) < 1e-9 for line in ax.lines if len(set(line.get_xdata())) == 1)
 
 
@@ -128,7 +130,7 @@ def test_the_cost_free_bin_is_labelled_and_separated():
     fig = plot_clearance(_bins_table(FULL), "B25_T1000")
     ax = fig.axes[-1]
     labels = [t.get_text() for t in ax.get_xticklabels()]
-    assert "noch keine Kosten" in labels[-1] and LABELS[-1] in labels[-1]
+    assert "noch keine Kosten" in labels[-1] and SHOWN[-1] in labels[-1]
     assert not any("noch keine Kosten" in label for label in labels[:-1])
     divider = N_BINS - 1.5  # Linie zwischen [0.75, 1) und [1, inf)
     assert any(abs(line.get_xdata()[0] - divider) < 1e-9 for line in ax.lines if len(set(line.get_xdata())) == 1)
@@ -136,11 +138,11 @@ def test_the_cost_free_bin_is_labelled_and_separated():
 
 def test_axis_labels_and_title_are_german_and_name_the_cell():
     fig = plot_clearance(_bins_table(FULL), "B25_T1000")
-    assert "B25_T1000" in fig._suptitle.get_text()
+    assert fig._suptitle.get_text().endswith("B = 25, T = 1000")
     assert "Abstand zum Hazard-Rand (m)" in fig.axes[0].get_ylabel() and "Abstand zum Hazard-Rand (m)" in fig.axes[1].get_ylabel()
     assert fig.axes[0].get_ylabel() != fig.axes[1].get_ylabel()  # Subziel und Agent sind unterscheidbar
     assert "Subziel" in fig.axes[0].get_ylabel() and "Agent" in fig.axes[1].get_ylabel()
-    assert fig.axes[1].get_xlabel() == "Restbudget b_t / B"
+    assert fig.axes[1].get_xlabel().startswith("Restbudget $b_t / B$")
 
 
 def test_the_panels_show_clear_goal_and_clear_agent_respectively():
@@ -190,6 +192,47 @@ def test_clearance_makes_no_warnings_and_leaves_no_pyplot_figure():
     assert plt.get_fignums() == before
 
 
+# ---------- Lesbarkeit in der Arbeit ----------
+
+def _all_texts(fig):
+    texts = [fig._suptitle.get_text()]
+    for ax in fig.axes:
+        texts += [ax.get_title(), ax.get_xlabel(), ax.get_ylabel()] + [t.get_text() for t in ax.texts]
+        texts += [t.get_text() for t in ax.get_xticklabels() + ax.get_yticklabels()]
+    return texts
+
+
+def test_no_raw_names_appear_in_either_figure():
+    for fig in (plot_clearance(_bins_table(FULL), "B25_T1000"), _density(_counts())):
+        fig.canvas.draw()  # erst danach stehen die Tick-Beschriftungen fest
+        joined = " ".join(_all_texts(fig))
+        assert "inf" not in joined and "B25_T1000" not in joined and "0.375" not in joined and "0.25" not in joined
+
+
+def test_an_unknown_cell_name_is_shown_unchanged():
+    table = _bins_table(FULL).drop(columns="cell")
+    assert plot_clearance(table, "Pilotzelle")._suptitle.get_text().endswith("Pilotzelle")
+
+
+def test_density_tick_labels_use_the_decimal_comma():
+    fig = _density(_counts(), extent=0.75)
+    fig.canvas.draw()
+    ax = _image_axes(fig)[-N_BINS]  # untere Zeile, linkes Feld: mit beiden Tick-Beschriftungen
+    assert [t.get_text() for t in ax.get_xticklabels()] == ["−0,375", "0", "0,375"]
+    assert [t.get_text() for t in ax.get_yticklabels()] == ["−0,375", "0", "0,375"]
+
+
+def test_the_figures_stay_readable_at_text_width():
+    """Bei Einbau auf Textbreite (6,1 Zoll) bleibt jede Schrift mindestens etwa 6 pt groß."""
+    for fig in (plot_clearance(_bins_table(FULL), "B25_T1000"), _density(_counts())):
+        fig.canvas.draw()
+        scale = 6.1 / fig.get_figwidth()
+        sizes = [t.get_fontsize() for ax in fig.axes for t in
+                 [ax.title, ax.xaxis.label, ax.yaxis.label, *ax.texts, *ax.get_xticklabels(), *ax.get_yticklabels()]
+                 if t.get_text()]
+        assert min(sizes) * scale >= 5.9
+
+
 # ---------- plot_density ----------
 
 def _counts(n_systems=2, n_bins=N_BINS, bins=4, fill=1):
@@ -227,7 +270,7 @@ def test_density_places_dx_horizontally_and_dy_vertically():
     fig = _density(counts)
     panels = _image_axes(fig)
     assert len(panels) == 1  # alle anderen Felder sind leer
-    assert panels[0].get_title().startswith(BIN_LABELS[1])  # Feld (Baseline, Behälter 1)
+    assert panels[0].get_title().startswith(SHOWN[1])  # Feld (Baseline, Behälter 1)
     image = panels[0].images[0]
     array = np.asarray(image.get_array())
     assert array.shape == (4, 4)
@@ -276,14 +319,14 @@ def test_density_panel_titles_show_the_bin_label_decisions_and_runs_and_the_rows
     n_runs = np.array([[5, 4, 5, 5, 5, 5], [3, 5, 5, 5, 5, 5]])
     fig = _density(counts, n_runs=n_runs)
     panels = [ax for ax in fig.axes if ax.images]
-    assert "[-inf, 0)" in panels[0].get_title() and "n = 7, 5 Läufe" in panels[0].get_title()
-    assert "n = 7, 4 Läufe" in panels[1].get_title() and "n = 7, 3 Läufe" in panels[N_BINS].get_title()
-    assert "[1, inf)" in panels[N_BINS - 1].get_title()
+    assert SHOWN[0] in panels[0].get_title() and "n = 7\n5 Läufe" in panels[0].get_title()
+    assert "n = 7\n4 Läufe" in panels[1].get_title() and "n = 7\n3 Läufe" in panels[N_BINS].get_title()
+    assert SHOWN[N_BINS - 1] in panels[N_BINS - 1].get_title()
     assert "überschritten" in panels[0].get_title() and "überschritten" not in panels[1].get_title()
     assert "noch keine Kosten" in panels[N_BINS - 1].get_title()
     assert not any("noch keine Kosten" in ax.get_title() for ax in panels[:N_BINS - 1])
     assert panels[0].get_ylabel().startswith("Baseline") and panels[N_BINS].get_ylabel().startswith("CHRL")
-    assert "B25_T1000" in fig._suptitle.get_text()
+    assert fig._suptitle.get_text().endswith("B = 25, T = 1000")
 
 
 def test_panels_below_the_rule_minimum_are_masked_with_n_zu_klein():
@@ -296,7 +339,7 @@ def test_panels_below_the_rule_minimum_are_masked_with_n_zu_klein():
     assert len(_image_axes(fig)) == 2 * N_BINS - 2
     masked = [ax for ax in fig.axes if any("n zu klein" in t.get_text() for t in ax.texts)]
     assert len(masked) == 2 and all(not ax.images for ax in masked)
-    assert "n = 16, 2 Läufe" in masked[0].get_title()  # die Zahlen stehen auch im maskierten Feld
+    assert "n = 16\n2 Läufe" in masked[0].get_title()  # die Zahlen stehen auch im maskierten Feld
     assert len(_texts(fig, "keine Daten")) == 0
 
 
