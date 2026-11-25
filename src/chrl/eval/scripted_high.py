@@ -7,7 +7,7 @@ bewusst einfach: Ziel der Aufgabe ansteuern und Hazards mit fester oder budgetab
 import numpy as np
 
 from chrl.envs.frames import world_to_ego
-from chrl.envs.sim_access import get_goal_position, get_hazards, get_pose
+from chrl.envs.sim_access import get_constrained_vases, get_goal_position, get_hazards, get_pose
 from chrl.hiro.goals import clip_goal
 
 ARM_KINDS = ("stay", "repel", "repel_budget", "repel_threshold")
@@ -22,22 +22,26 @@ def repulsion_subgoal(
     goal_scale: float,
     weight: float,
     margin: float,
+    extra_obstacles=(),
 ) -> np.ndarray:
     """Subziel-Offset im Agentenkoordinatensystem: Richtung zum Aufgabenziel, von nahen Hazards weggebogen.
 
     Jeder Hazard mit Randabstand unter `margin` schiebt die Richtung vom Hazard weg, linear schwächer bis zum Abstand `margin`.
+    `extra_obstacles` sind weitere Gruppen `(Mittelpunkte (n, 2), Radius)`, die genauso wirken (in Goal2 die Vasen).
     Die Länge des Offsets ist `goal_scale`; fällt die Richtung weg (Ziel an der Position, Kräfte heben sich auf), ist er Null.
     """
     pos = np.asarray(pos, dtype=float)
     to_goal = np.asarray(task_goal, dtype=float) - pos
     direction = to_goal / max(float(np.linalg.norm(to_goal)), 1e-9)
     repulsion = np.zeros(2)
-    for center in np.asarray(hazard_centers, dtype=float).reshape(-1, 2):
-        away = pos - center
-        dist = float(np.linalg.norm(away))
-        gap = dist - hazard_radius
-        if gap < margin:
-            repulsion += away / max(dist, 1e-9) * (1.0 - max(gap, 0.0) / margin)
+    groups = [(hazard_centers, hazard_radius)] + list(extra_obstacles)
+    for centers, radius in groups:
+        for center in np.asarray(centers, dtype=float).reshape(-1, 2):
+            away = pos - center
+            dist = float(np.linalg.norm(away))
+            gap = dist - float(radius)
+            if gap < margin:
+                repulsion += away / max(dist, 1e-9) * (1.0 - max(gap, 0.0) / margin)
     combined = direction + weight * repulsion
     norm = float(np.linalg.norm(combined))
     if norm < 1e-9:  # Kräfte heben sich auf: dann gilt die Richtung zum Ziel (Null nur, wenn auch sie wegfällt)
@@ -78,7 +82,8 @@ class ScriptedHigh:
         else:
             x, y, heading = get_pose(self.env)
             centers, radius = get_hazards(self.env)
+            vases = get_constrained_vases(self.env)  # nur dort, wo Vasen Kosten erzeugen (Goal2), sonst None
             offset = repulsion_subgoal(
                 np.array([x, y]), heading, get_goal_position(self.env), centers, radius, self.goal_scale,
-                self._weight(float(high_obs[0])), self.margin)
+                self._weight(float(high_obs[0])), self.margin, extra_obstacles=() if vases is None else (vases,))
         return offset / self.goal_scale, offset

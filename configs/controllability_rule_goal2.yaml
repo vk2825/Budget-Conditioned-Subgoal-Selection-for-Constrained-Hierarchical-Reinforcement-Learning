@@ -1,0 +1,47 @@
+# Steuerbarkeitstest in SafetyPointGoal2-v0 (auftrag-goal2-autonom.md, Teil C, 2026-11-25): bringt in Goal2 eine vom Restbudget
+# abhängige Regel mehr als feste Regeln? Der Test erklärt das Ergebnis des Goal2-Sweeps, er entscheidet nicht darüber.
+# Arme, Abstoßung und die Werte von V0, V1, V2 wie in Goal1 (controllability_rule_budget2.yaml). Neu ist V3 (Einhaltung je
+# Episode, vorab festgelegt): je Budget-Arm und Lauf Erfüllungsrate minus obere konkave Hülle der Punkte (Return, Erfüllungsrate)
+# der festen Arme beim Return des Arms; Return außerhalb der Spanne der festen Arme: der Lauf zählt nicht; t-Intervall zum Niveau
+# 0,05 geteilt durch die Zahl der Budget-Arme; V3 ja, wenn bei einem Arm die untere Grenze über 0 liegt und mindestens die
+# Hälfte der Läufe zählt, sonst nein. Fällt V0 durch, ist V3 wie V1 und V2 nicht bestimmt. Bei festen Armen mit gleichem Return
+# zählt für die Hülle die höhere Erfüllungsrate.
+# In Goal2 kosten Hazards und Vasen (Berührung und Bewegung, am Simulator gemessen am 2026-11-25); die Skript-Arme meiden beide.
+# Vasen-Radius = Umkreis der Grundfläche plus Radius der Agentenkugel (0,141 + 0,1), damit Randabstand 0 wie bei den Hazards
+# "ab hier kostet es" bedeutet. In Goal1 (Vase ohne Kosten) bleibt es bei den Hazards.
+# env_id gehört zum Fingerabdruck: Läufe oder Ergebnisordner aus Goal1 passen nicht zu dieser Regel.
+# Hauptlauf genau einmal auf den Baseline-Modellen des Goal2-Sweeps in B 25 und B 10, sobald je 10 Seeds vollständig sind. Sind es
+# zum Stichtag (2026-12-05 20:00) weniger, zählen alle dann vollständigen Seeds (mindestens 5): `seed_ids` wird dann auf diese
+# gekürzt; die Liste ergibt sich aus der Vollständigkeit, nicht aus Ergebnissen, und gehört nicht zum Fingerabdruck der Regel.
+# Einschränkung wie in Goal1: die Skript-Arme lesen Ziel, Hazards und Vasen direkt aus dem Simulator.
+# Auswertung: scripts/analyze_controllability.py.
+env_id: SafetyPointGoal2-v0
+systems: [hiro_baseline]
+cells:
+  - {budget: 25, episode_len: 1000}
+  - {budget: 10, episode_len: 1000}
+seed_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+n_episodes: 50
+seed_base: 1000000
+repulsion:
+  margin: 0.5
+arms:
+  - {name: stay, kind: stay}
+  - {name: repel_w0, kind: repel, weight: 0.0}
+  - {name: repel_w0p5, kind: repel, weight: 0.5}
+  - {name: repel_w1, kind: repel, weight: 1.0}
+  - {name: repel_w2, kind: repel, weight: 2.0}
+  - {name: repel_w4, kind: repel, weight: 4.0}
+  - {name: repel_w8, kind: repel, weight: 8.0}
+  - {name: repel_w16, kind: repel, weight: 16.0}
+  - {name: repel_budget, kind: repel_budget, weight_max: 16.0}
+  - {name: repel_thr75, kind: repel_threshold, threshold: 0.75, weight_above: 0.0, weight_below: 16.0}
+  - {name: repel_thr50, kind: repel_threshold, threshold: 0.5, weight_above: 0.0, weight_below: 16.0}
+  - {name: repel_thr25, kind: repel_threshold, threshold: 0.25, weight_above: 0.0, weight_below: 16.0}
+verdicts:
+  alpha: 0.05
+  validity_min_return_ratio: 0.5
+  control_min_cost_reduction_frac_of_budget: 0.25
+  control_max_return_loss_ratio: 0.5
+  v2_min_valid_fraction: 0.5
+  v3_episode_satisfaction: true

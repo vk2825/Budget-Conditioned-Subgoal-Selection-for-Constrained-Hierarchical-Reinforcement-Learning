@@ -68,6 +68,8 @@ def validate_rule(rule: dict) -> dict:
     if not isinstance(rule["repulsion"], dict) or "margin" not in rule["repulsion"]:
         raise ValueError("repulsion der Regel muss margin nennen")
     _positive_finite(rule["repulsion"]["margin"], "margin der Abstoßung")
+    if "env_id" in rule and (not isinstance(rule["env_id"], str) or not rule["env_id"]):
+        raise ValueError(f"env_id der Regel muss ein nicht leerer Text sein, ist {rule['env_id']!r}")
     seen = set()
     for arm in rule["arms"]:
         if not isinstance(arm, dict) or not isinstance(arm.get("name"), str) or not arm["name"]:
@@ -116,11 +118,14 @@ def parse_run_name(name: str) -> dict:
 
 
 def rule_fingerprint(rule: dict) -> str:
-    """Hash der Regelteile, die das Verhalten der Arme bestimmen (Arme, Abstoßung, Episodenzahl, seed_base).
+    """Hash der Regelteile, die das Verhalten der Arme bestimmen (Arme, Abstoßung, Episodenzahl, seed_base, dazu `env_id`, wenn
+    die Regel eine Umgebung nennt; ohne `env_id` bleibt der Hash wie bei den Goal1-Regeln).
 
     Seeds und Zellen gehören nicht dazu: Anteile (`--shard`) und spätere Erweiterungen sollen im selben Ordner möglich bleiben."""
     rule = validate_rule(rule)
     relevant = {key: rule[key] for key in ("arms", "repulsion", "n_episodes", "seed_base")}
+    if "env_id" in rule:
+        relevant["env_id"] = rule["env_id"]
     return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -210,6 +215,8 @@ def probe_run(run_dir: Path, rule: dict, env=None) -> pd.DataFrame:
         raise ValueError(f"Der Laufname {run_dir.name!r} hat nicht die Form <system>_B<budget>_T<episode_len>_s<seed>")
     system, seed = match["system"], int(match["seed"])
     env_cfg = env_cfg_for_run(run_dir)
+    if "env_id" in rule and env_cfg["env_id"] != rule["env_id"]:
+        raise ValueError(f"{run_dir.name} stammt aus {env_cfg['env_id']}, die Regel gilt für {rule['env_id']}")
     if not math.isclose(float(match["budget"]), env_cfg["budget"]) or int(match["episode_len"]) != env_cfg["episode_len"]:
         raise ValueError(f"Der Name {run_dir.name} widerspricht der summary.json (budget {env_cfg['budget']:g}, "
                          f"episode_len {env_cfg['episode_len']})")

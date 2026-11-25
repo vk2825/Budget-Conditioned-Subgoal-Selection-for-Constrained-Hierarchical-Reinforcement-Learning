@@ -1,4 +1,4 @@
-"""Auswertung des Steuerbarkeitstests (Plan 7): die vorab festgelegten Urteile V0 bis V2 je Zelle.
+"""Auswertung des Steuerbarkeitstests (Plan 7): die vorab festgelegten Urteile V0 bis V2 (in Goal2 dazu V3) je Zelle.
 
 Eingabe sind die Dateien `controllability_<Lauf>.csv` der Laufschleife (`chrl.eval.controllability`), Regel ist
 `configs/controllability_rule.yaml`. Je Zelle (Budget) werden zuerst Lauf-Mittel gebildet, dann über die Läufe gemittelt; alle
@@ -20,6 +20,11 @@ Intervalle sind t-Intervalle über die Läufe (`alpha` der Regel).
      gelegt (strenger als die Linie: gemischte Gewichte erreichen die Hülle ohne `b_t`), mit `alpha` durch die Zahl der Arme geteilt;
      V2 ist ja, wenn ein Arm besteht. Der Gewinn gegen die Linie steht beschreibend daneben.
   Mit weniger als zwei Läufen ist auch V1 nicht bestimmbar (kein Intervall).
+  V3 Einhaltung je Episode (nur, wenn `verdicts.v3_episode_satisfaction` gesetzt ist; Goal2, vorab festgelegt): je Budget-Arm und
+     Lauf die Erfüllungsrate des Arms minus die obere konkave Hülle der Punkte (Return, Erfüllungsrate) der festen Arme, ausgewertet
+     beim Return des Arms. Liegt der Return außerhalb der Spanne der festen Arme, zählt der Lauf nicht. t-Intervall zum Niveau
+     `alpha` geteilt durch die Zahl der Budget-Arme; V3 ist ja, wenn bei einem Arm die untere Grenze über 0 liegt und mindestens
+     die Hälfte der Läufe zählt, sonst nein. Fällt V0 durch, ist V3 `None` (wie V1 und V2).
 
 Die Läufe werden streng eingelesen: Dateiname, Spalten (system, budget, episode_len, seed, reset_seed) und das Manifest der
 Laufschleife (`probe_manifest.json`, Fingerabdruck der Regelteile) müssen zusammenpassen, sonst bricht `load_probe` ab.
@@ -44,6 +49,7 @@ REPORT_FILE = "analysis_verdicts.json"
 METRICS = ("ret", "cost", "satisfied")
 BUDGET_KINDS = ("repel_budget", "repel_threshold")  # Arme, deren Gewicht vom Restbudget abhängt
 _COST_TIE = 9  # Kosten werden für die Gleichstandsprüfung auf diese Nachkommastellen gerundet
+_RET_TIE = 9  # Returns werden für die Gleichstandsprüfung der Hülle in V3 auf diese Nachkommastellen gerundet
 _VERDICT_KEYS = ("alpha", "validity_min_return_ratio", "control_min_cost_reduction_frac_of_budget", "control_max_return_loss_ratio",
                  "v2_min_valid_fraction")
 LIMITATION = ("Ein handgeschriebener Regeltyp zeigt nur, was mindestens möglich ist: \"V2 nein\" beweist nicht, dass keine bessere "
@@ -120,6 +126,8 @@ def validate_verdicts(rule: dict) -> dict:
         raise ValueError(f"verdicts.control_max_return_loss_ratio muss in [0, 1) liegen, ist {block['control_max_return_loss_ratio']!r}")
     if not 0 < block["v2_min_valid_fraction"] <= 1:
         raise ValueError(f"verdicts.v2_min_valid_fraction muss in (0, 1] liegen, ist {block['v2_min_valid_fraction']!r}")
+    if "v3_episode_satisfaction" in block and not isinstance(block["v3_episode_satisfaction"], bool):
+        raise ValueError(f"verdicts.v3_episode_satisfaction muss true oder false sein, ist {block['v3_episode_satisfaction']!r}")
     if len(rule["systems"]) != 1:
         raise ValueError(f"Die Auswertung rechnet ein System je Regel, die Regel nennt {rule['systems']}")
     _zero_weight_arm(rule)
@@ -279,6 +287,66 @@ def frontier_gain(run_df: pd.DataFrame, rule: dict, arm: str | None = None) -> d
             "reason": "ok"}
 
 
+def satisfaction_gain(run_df: pd.DataFrame, rule: dict, arm: str) -> dict:
+    """V3, ein Lauf: Erfüllungsrate von `arm` minus die obere konkave Hülle der Punkte (Return, Erfüllungsrate) der festen Arme
+    (Art `repel`), ausgewertet beim Return von `arm`. Bei festen Armen mit gleichem Return zählt für die obere Hülle die höhere
+    Erfüllungsrate.
+
+    Ergebnis `{"gain", "reason"}`; ist die Hülle dort nicht bestimmbar, ist `gain` NaN und `reason` einer von `outside` (Return
+    außerhalb der Spanne der festen Arme), `too_few_points` (weniger als zwei verschiedene Returns), `not_finite`.
+    """
+    rule = validate_verdicts(rule)
+    if run_df["run"].nunique() != 1:
+        raise ValueError(f"satisfaction_gain rechnet einen Lauf, die Tabelle hat {run_df['run'].nunique()}")
+    means = run_df.groupby("arm")[["ret", "satisfied"]].mean()
+    fixed = list(_weights(rule))
+    for name in fixed + [arm]:
+        if name not in means.index:
+            raise ValueError(f"Der Arm {name} fehlt im Lauf {run_df['run'].iloc[0]}")
+    points, target = means.loc[fixed], means.loc[arm]
+    if not (np.isfinite(points.to_numpy()).all() and np.isfinite(target.to_numpy()).all()):
+        return {"gain": math.nan, "reason": "not_finite"}
+    merged = (points.assign(ret_key=points["ret"].round(_RET_TIE)).groupby("ret_key")
+              .agg(ret=("ret", "mean"), satisfied=("satisfied", "max")).sort_values("ret"))
+    if len(merged) < 2:
+        return {"gain": math.nan, "reason": "too_few_points"}
+    xs, ys = merged["ret"].to_numpy(), merged["satisfied"].to_numpy()
+    ret = float(target["ret"])
+    tolerance = 10.0 ** -_RET_TIE
+    if ret < xs[0] - tolerance or ret > xs[-1] + tolerance:
+        return {"gain": math.nan, "reason": "outside"}
+    hull_x, hull_y = _upper_hull(xs, ys)
+    return {"gain": float(target["satisfied"] - np.interp(ret, hull_x, hull_y)), "reason": "ok"}
+
+
+def _episode_satisfaction(sub: pd.DataFrame, rule: dict) -> dict:
+    """V3 je Zelle: jeder Budget-Arm gegen die Hülle (Return, Erfüllungsrate), Niveau `alpha` durch die Zahl der Budget-Arme.
+
+    Ein Arm besteht, wenn mindestens die Hälfte der Läufe zählt und die untere Grenze seines t-Intervalls über 0 liegt; V3 ist ja,
+    wenn ein Arm besteht, sonst nein.
+    """
+    arms = _budget_arms(rule)
+    alpha = rule["verdicts"]["alpha"] / len(arms)
+    n_runs = int(sub["run"].nunique())
+    needed = math.ceil(n_runs / 2 - 1e-9)
+    per_arm = {}
+    for name in arms:
+        gains, invalid = [], Counter()
+        for _, run_df in sub.groupby("run", sort=True):
+            result = satisfaction_gain(run_df, rule, name)
+            if result["reason"] == "ok":
+                gains.append(result["gain"])
+            else:
+                invalid[result["reason"]] += 1
+        low, high = t_interval(gains, alpha)
+        enough = len(gains) >= needed
+        per_arm[name] = {"gain_mean": float(np.mean(gains)) if gains else math.nan, "gain_low": low, "gain_high": high,
+                         "n_valid": len(gains), "n_runs": n_runs, "needed_valid": needed, "invalid": dict(invalid),
+                         "passed": bool(enough and math.isfinite(low) and low > 0)}
+    return {"passed": any(arm["passed"] for arm in per_arm.values()), "alpha": alpha, "benchmark": "hull_return_satisfaction",
+            "arms": per_arm}
+
+
 def _frontier_summary(sub: pd.DataFrame, rule: dict, arm: str | None, alpha: float | None = None, hull: bool = False) -> dict:
     """Gewinn je Lauf gegen die Linie (Mittel, t-Intervall zum Niveau `alpha`, Standard `verdicts.alpha`); mit `hull` zusätzlich gegen die Hülle."""
     alpha = rule["verdicts"]["alpha"] if alpha is None else alpha
@@ -381,7 +449,8 @@ def _reading(v0: dict, v1: dict | None, v2: dict | None) -> str:
 
 
 def verdicts(df: pd.DataFrame, rule: dict) -> dict:
-    """Urteile V0 bis V2 je Zelle (Schlüssel `B<Budget>`); Aufbau siehe Modulkopf. Fällt V0 durch, sind V1 und V2 `None`."""
+    """Urteile V0 bis V2 (und V3, wenn die Regel es verlangt) je Zelle (Schlüssel `B<Budget>`); Aufbau siehe Modulkopf.
+    Fällt V0 durch, sind V1, V2 und V3 `None`."""
     rule = validate_verdicts(rule)
     result = {}
     for cell in rule["cells"]:
@@ -393,6 +462,8 @@ def verdicts(df: pd.DataFrame, rule: dict) -> dict:
         v2 = _benefit(sub, rule) if v0["passed"] else None
         result[key] = {"n_runs": int(sub["run"].nunique()), "V0": v0, "V1": v1, "V2": v2, "reading": _reading(v0, v1, v2),
                        "trained_vs_frontier": _frontier_summary(sub, rule, TRAINED_ARM)}
+        if rule["verdicts"].get("v3_episode_satisfaction"):
+            result[key]["V3"] = _episode_satisfaction(sub, rule) if v0["passed"] else None
     return result
 
 
@@ -454,6 +525,16 @@ def _verdict_text(key: str, cell: dict) -> list[str]:
             lines.append(f"  V2 {_yes_no(v2['passed'])}: Gewinn {_format(v2['gain_mean'])} [{_format(v2['gain_low'])}; {_format(v2['gain_high'])}], "
                          f"gültige Läufe {v2['n_valid']} von {v2['n_runs']} (verlangt mindestens {v2['needed_valid']}), "
                          f"ungültig {v2['invalid'] or 'keine'}")
+    v3 = cell.get("V3")
+    if "V3" in cell and v3 is None:
+        lines.append("  V3 nicht bestimmt (V0 nicht bestanden)")
+    if v3 is not None:
+        lines.append(f"  V3 {'ja' if v3['passed'] else 'nein'} (Einhaltung je Episode: je Budget-Arm Erfüllungsrate gegen die Hülle "
+                     f"(Return, Erfüllungsrate) der festen Arme, Niveau alpha {v3['alpha']:.4f}):")
+        for name, arm in v3["arms"].items():
+            lines.append(f"    {name}: {'ja' if arm['passed'] else 'nein'}, Gewinn {_format(arm['gain_mean'])} "
+                         f"[{_format(arm['gain_low'])}; {_format(arm['gain_high'])}], gültige Läufe {arm['n_valid']} von "
+                         f"{arm['n_runs']} (verlangt mindestens {arm['needed_valid']}), ungültig {arm['invalid'] or 'keine'}")
     lines.append(f"  trainiert gegen die Linie (ohne Urteil): Gewinn {_format(trained['gain_mean'])} "
                  f"[{_format(trained['gain_low'])}; {_format(trained['gain_high'])}], gültig {trained['n_valid']} von {trained['n_runs']}")
     lines.append(f"  Lesart: {cell['reading']}")
