@@ -1,9 +1,5 @@
 # Budget-Conditioned Subgoal Selection for Constrained Hierarchical Reinforcement Learning
 
-![Python 3.10](https://img.shields.io/badge/Python-3.10-3776AB?logo=python&logoColor=white)
-![Plattform](https://img.shields.io/badge/Plattform-Windows%2C%20CPU-555555)
-![Status](https://img.shields.io/badge/Status-abgeschlossen-2E8B57)
-
 Code zur Bachelorarbeit von Vanessa Kratzke an der Helmut-Schmidt-Universität / Universität der Bundeswehr Hamburg, Professur für Informatik im Maschinenbau (Betreuer: Johannes Roland Schmidt, Erstprüfer: Prof. Dr. Oliver Niggemann).
 
 Ein hierarchischer Agent im Stil von HIRO wählt Subziele für einen untergeordneten Agenten. In der Variante **CHRL** bekommt die übergeordnete Ebene zusätzlich das Restbudget `b_t / B` des Sicherheitsbudgets als Eingabe, die **Baseline** ist derselbe Agent ohne diese Eingabe. Getestet wird in Safety-Gymnasium (`SafetyPointGoal1-v0`, nachträglich auch `SafetyPointGoal2-v0`).
