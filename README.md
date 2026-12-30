@@ -4,7 +4,7 @@ Bachelorarbeit von Vanessa Kratzke an der Helmut-Schmidt-Universität / Universi
 
 Ein hierarchischer Agent im Stil von HIRO wählt Subziele für einen untergeordneten Agenten. In der Variante **CHRL** bekommt die übergeordnete Ebene zusätzlich das Restbudget `b_t / B` des Sicherheitsbudgets als Eingabe, die **Baseline** ist derselbe Agent ohne diese Eingabe. Getestet wird in Safety-Gymnasium (`SafetyPointGoal1-v0`).
 
-**Stand:** Implementierung, Tests und Auswertung sind fertig. Die Hauptläufe (200 Läufe) rechnen noch, Ergebnisse stehen deshalb hier noch nicht. Der Code ist unter Windows entwickelt und getestet (Python 3.10, nur CPU).
+**Stand:** Die Arbeit ist abgeschlossen. Die 200 Hauptläufe sind gerechnet und in der Arbeit ausgewertet, alle vier vorab festgelegten Urteile lauten "kein nachweisbarer Unterschied". Die Rohdaten der Läufe (`runs/`, Modelle) liegen nicht im Repository, hier stehen nur die zusammengefassten Ergebnisse des Piloten und der Validierung (`results/`). Der Code ist unter Windows entwickelt und getestet (Python 3.10, nur CPU).
 
 ## Fragestellungen
 
@@ -28,7 +28,15 @@ Zwei Systeme (Baseline, CHRL), jeweils 2,5 Mio Schritte, 20 Seeds, Subziel-Inter
 | 1 bis 3 | 10, 25, 50 | 1000 | Skalierung mit dem Budget |
 | 4, 5 | 25 | 500, 2000 | Skalierung mit der Episodenlänge |
 
-Das sind 200 Läufe. Der eingefrorene Stand der Hauptläufe ist der Tag `sweep-v1`. Als Erweiterung ist `SafetyPointGoal2-v0` vorbereitet (`configs/base_goal2.yaml`, `configs/goal2_*.yaml`, `configs/sweep_goal2.yaml`).
+Das sind 200 Läufe. Der eingefrorene Stand der Hauptläufe ist der Tag `sweep-v1`.
+
+Nachträglich wurde derselbe Vergleich in `SafetyPointGoal2-v0` gerechnet (`B` = 10, 25, 50 bei `T = 1000`, 10 Seeds, 2,5 Mio Schritte, Code ab Tag `goal2-v1`). Subziel-Intervall, Subziel-Bereich und Lernrate des Multiplikators wurden dafür nur an der Baseline neu abgestimmt (`configs/base_goal2.yaml`, `configs/goal2_*_rule.yaml`).
+
+Außerdem gibt es drei ergänzende Untersuchungen, die nach dem Hauptergebnis entstanden und seine Urteile nicht ändern:
+
+- **Steuerbarkeitstest** (`scripts/probe_controllability.py`, `scripts/analyze_controllability.py`, `configs/controllability_*.yaml`): ein handgeschriebenes High-Level mit festen und budgetabhängigen Regeln auf den trainierten Low-Levels der Baseline, auch in Goal2 (Tag `goal2-controllability-v1`).
+- **Überschreitungssignal** (`cost_signal=overshoot`, Tags `overshoot-v1` und `overshoot-v2`, `configs/overshoot_*.yaml`): das Lernsignal zählt nur Kosten über dem Budget.
+- **Eingriffsanalysen** der Budget-Eingabe am trainierten High-Level (`scripts/probe_budget_sensitivity.py`, Regeln `configs/budget_sensitivity_rule.yaml`, `critic_probe_rule.yaml`, `gradient_probe_rule.yaml` und `interaction_probe_rule.yaml`).
 
 ## Aufbau des Repositories
 
@@ -44,7 +52,7 @@ Das sind 200 Läufe. Der eingefrorene Stand der Hauptläufe ist der Tag `sweep-v
 | `src/chrl/omni/` | Anbindung der OmniSafe-Referenz |
 | `scripts/` | Kommandozeilenwerkzeuge für Läufe, Bewertung und Auswertung |
 | `configs/` | Konfigurationen und Entscheidungsregeln (Übersicht unten) |
-| `tests/` | über 800 Tests |
+| `tests/` | über 1200 Tests |
 | `results/` | zusammengefasste Ergebnisse des Piloten und der Validierung (CSV/JSON) |
 
 ## Einrichtung und Nutzung
@@ -53,7 +61,7 @@ Voraussetzung: Windows, Python 3.10, [uv](https://docs.astral.sh/uv/). Die Abhä
 
 ```bash
 uv sync                     # mit --extra reference zusätzlich OmniSafe für die Referenz
-uv run pytest -q            # Tests, rund 6 Minuten
+uv run pytest -q            # Tests, rund 11 Minuten
 ```
 
 Einen einzelnen Lauf starten (CHRL, ohne `--use-budget` die Baseline):
@@ -86,11 +94,15 @@ Unter Windows muss `torch` vor `pandas` importiert werden (sonst Fehler 1114); d
 | `k_probe_rule.yaml`, `budget_floor_rule.yaml`, `hierarchy_rule.yaml` | Wahl von `k`, Test der Untergrenze für `b_t / B`, Prüfung des Low-Levels |
 | `validation_*.yaml`, `equivalence_rule.yaml` | Vergleich des eigenen Lerners mit OmniSafe |
 | `pilot*.yaml` | Pilot: PPOLag gegen SACLag, Wahl des Lerners |
-| `budget_sensitivity_rule.yaml` | ergänzende Analyse der Wirkung der Budget-Eingabe |
+| `budget_sensitivity_rule.yaml`, `critic_probe_rule.yaml`, `gradient_probe_rule.yaml`, `interaction_probe_rule.yaml` | ergänzende Analysen der Wirkung der Budget-Eingabe |
+| `controllability_*.yaml` | Steuerbarkeitstest mit handgeschriebenem High-Level |
+| `overshoot_*.yaml`, `sweep_overshoot*.yaml` | Pilot und Auswertung des Überschreitungssignals |
 | `base_goal2.yaml`, `goal2_*.yaml`, `sweep_goal2.yaml` | Erweiterung auf `SafetyPointGoal2-v0` |
 
 ## Branches und Tags
 
-- `own-learner`: aktueller Arbeitsstand mit dem eigenen Lerner, der Hierarchie und der Auswertung.
-- `main`: früherer Stand mit dem Pilot auf OmniSafe.
-- Tag `sweep-v1`: Code der Hauptläufe.
+- `main`: Stand der abgegebenen Arbeit, mit dem eigenen Lerner, der Hierarchie und der Auswertung.
+- `own-learner`: Arbeitsbranch, in dem dieser Stand entstanden ist, zeigt auf denselben Commit.
+- Tag `sweep-v1`: Code der 200 Hauptläufe.
+- Tags `goal2-v1` und `goal2-controllability-v1`: Code der Goal2-Läufe und Festlegung der Regel des Steuerbarkeitstests vor der Auswertung.
+- Tags `overshoot-v1` und `overshoot-v2`: Code des Überschreitungssignals.
