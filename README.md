@@ -26,18 +26,15 @@ Ein hierarchischer Agent im Stil von HIRO wählt Subziele für einen untergeordn
 Sicheres Reinforcement Learning verlangt, dass ein Agent eine Kostenschranke einhält, etwa eine Obergrenze für Verstöße je Episode. Hierarchische Verfahren zerlegen eine Aufgabe in Subziele, wählen diese aber ohne Kenntnis davon, wie viel Budget in der laufenden Episode noch übrig ist. Die Arbeit prüft, ob die High-Level-Policy mit dem Restbudget als zusätzlicher Eingabe bessere oder sicherere Subziele wählt.
 
 ```mermaid
-flowchart LR
-    ENV["Umgebung<br/>SafetyPointGoal1-v0"]
-    HL["High-Level (SAC-Lagrangian)<br/>wählt alle k Schritte ein Subziel (dx, dy)"]
+flowchart TB
+    B["Restbudget b_t / B<br/>(nur CHRL)"]
+    HL["High-Level (SAC-Lagrangian)<br/>wählt alle k Schritte ein Subziel"]
     LL["Low-Level (SAC)<br/>erreicht das Subziel, kennt keine Kosten"]
-    B["Restbudget b_t / B<br/>nur CHRL"]
-    ENV -- "Zustand s_t" --> HL
-    B -. "zusätzliche Eingabe" .-> HL
-    HL -- "Subziel g_t" --> LL
-    ENV -- "Zustand s_t" --> LL
-    LL -- "Aktion a_t" --> ENV
-    ENV -- "Kosten c_t" --> B
-    ENV -- "Kosten und Return" --> HL
+    ENV["Umgebung (Safety-Gymnasium)"]
+    B -.-> HL
+    HL -- "Subziel" --> LL
+    LL -- "Aktion" --> ENV
+    ENV -- "Zustand, Kosten" --> HL
 ```
 
 Die drei Forschungsfragen:
