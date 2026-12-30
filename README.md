@@ -52,7 +52,7 @@ Die drei Forschungsfragen:
 
 ## Ergebnisse
 
-Hauptversuch: 200 Läufe (zwei Systeme, fünf Zellen, 20 Seeds je Zelle und System, 2,5 Mio Schritte). Die Läufe sind seed-weise gepaart, die Intervalle sind 95-%-$t$-Intervalle der gepaarten Differenz. Es gibt vier vorab festgelegte Urteile:
+Hauptversuch: 200 Läufe (zwei Systeme, fünf Zellen, 20 Seeds je Zelle und System, 2,5 Mio Schritte). Die Läufe sind seed-weise gepaart, die Intervalle sind 95-%-Intervalle der gepaarten Differenz (t-Verteilung). Es gibt vier vorab festgelegte Urteile:
 
 | Urteil | Differenz (CHRL minus Baseline) | Intervall | Ergebnis |
 |---|---|---|---|
